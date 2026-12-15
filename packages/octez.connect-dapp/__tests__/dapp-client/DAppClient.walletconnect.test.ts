@@ -127,3 +127,33 @@ describe('DAppClient WalletConnect session checks', () => {
     await client.destroy()
   })
 })
+
+describe('DAppClient binds WalletConnect session restore to the active account', () => {
+  afterEach(() => jest.restoreAllMocks())
+
+  const withFakeTransport = async () => {
+    const ctx = await connectedWcDapp()
+    const fake = {
+      setPreferredSessionTopic: jest.fn(),
+      forceUpdate: jest.fn(),
+      connectionStatus: 'CONNECTED'
+    }
+    ;(ctx.client as any).walletConnectTransport = fake
+    jest.spyOn(ctx.client as any, 'setTransport').mockResolvedValue(undefined)
+    jest.spyOn(ctx.client as any, 'setActivePeer').mockResolvedValue(undefined)
+    jest.spyOn(ctx.client as any, 'getPeer').mockResolvedValue(undefined)
+
+    return { ...ctx, fake }
+  }
+
+  it('hands the active account session topic to the transport before it is selected', async () => {
+    const { client, fake } = await withFakeTransport()
+    const account = (await client.getActiveAccount())!
+
+    await client.setActiveAccount(account)
+
+    expect(account.senderId).toBe('topic-active')
+    expect(fake.setPreferredSessionTopic).toHaveBeenCalledWith('topic-active')
+    await client.destroy()
+  })
+})

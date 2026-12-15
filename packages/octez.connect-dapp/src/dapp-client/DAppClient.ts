@@ -1000,6 +1000,7 @@ export class DAppClient extends Client {
           } else if (origin === Origin.P2P) {
             resolve(await super.init(this.p2pTransport))
           } else if (origin === Origin.WALLETCONNECT && this.walletConnectTransport) {
+            this.walletConnectTransport.setPreferredSessionTopic(activeAccount.senderId)
             resolve(await super.init(this.walletConnectTransport))
           } else {
             // The persisted active account was paired over WalletConnect but WC
@@ -1288,6 +1289,7 @@ export class DAppClient extends Client {
       } else if (origin === Origin.P2P) {
         await this.setTransport(this.p2pTransport)
       } else if (origin === Origin.WALLETCONNECT && this.walletConnectTransport) {
+        this.walletConnectTransport.setPreferredSessionTopic(account.senderId)
         await this.setTransport(this.walletConnectTransport)
         this.walletConnectTransport.forceUpdate('INIT')
       } else if (origin === Origin.WALLETCONNECT) {
