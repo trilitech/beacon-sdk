@@ -280,7 +280,7 @@ describe('sendMessage unwrapping and routing', () => {
 
     await client.sendMessage(JSON.stringify(wrapper))
 
-    expect(requestPermissions).toHaveBeenCalledWith(wrapper.message.blockchainData)
+    expect(requestPermissions).toHaveBeenCalledWith(wrapper.message.blockchainData, 'wrapper-perm-1')
     // The WRAPPER id is what gets queued for the response envelope.
     expect((client as any).messageIds).toEqual(['wrapper-perm-1'])
   })
@@ -301,7 +301,8 @@ describe('sendMessage unwrapping and routing', () => {
     await client.sendMessage(JSON.stringify(flat))
 
     expect(requestPermissions).toHaveBeenCalledWith(
-      expect.objectContaining({ network: { type: NetworkType.MAINNET }, scopes: ['sign'] })
+      expect.objectContaining({ network: { type: NetworkType.MAINNET }, scopes: ['sign'] }),
+      'flat-1'
     )
     expect((client as any).messageIds).toEqual(['flat-1'])
   })
@@ -330,11 +331,14 @@ describe('sendMessage unwrapping and routing', () => {
       })
     )
 
-    expect(sendOperations).toHaveBeenCalledWith({
-      operationDetails: [{ kind: 'transaction' }],
-      network: MAINNET_CAIP2,
-      sourceAddress: 'tz1source'
-    })
+    expect(sendOperations).toHaveBeenCalledWith(
+      {
+        operationDetails: [{ kind: 'transaction' }],
+        network: MAINNET_CAIP2,
+        sourceAddress: 'tz1source'
+      },
+      'wrapper-op-1'
+    )
 
     await client.sendMessage(
       JSON.stringify({
@@ -356,11 +360,14 @@ describe('sendMessage unwrapping and routing', () => {
       })
     )
 
-    expect(signPayload).toHaveBeenCalledWith({
-      signingType: SigningType.MICHELINE,
-      payload: '0501',
-      sourceAddress: 'tz1source'
-    })
+    expect(signPayload).toHaveBeenCalledWith(
+      {
+        signingType: SigningType.MICHELINE,
+        payload: '0501',
+        sourceAddress: 'tz1source'
+      },
+      'wrapper-sign-1'
+    )
   })
 
   it('replies with a wrapped Error for tezos payloads without a WC RPC', async () => {

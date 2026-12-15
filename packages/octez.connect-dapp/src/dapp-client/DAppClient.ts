@@ -3573,11 +3573,16 @@ export class DAppClient extends Client {
     senderId: string,
     connectionInfo: ConnectionContext
   ): Promise<boolean> {
-    if (connectionInfo.origin === Origin.WALLETCONNECT) {
-      return true
-    }
     await this.activeAccountLoaded
     const active = await this.getActiveAccount()
+
+    if (connectionInfo.origin === Origin.WALLETCONNECT) {
+      // The WalletConnect transport stamps messages with the session topic as
+      // senderId; its connection id is the dApp's own listening key.
+      return Boolean(
+        active && active.origin.type === Origin.WALLETCONNECT && active.senderId === senderId
+      )
+    }
 
     return Boolean(
       active &&
@@ -3611,7 +3616,14 @@ export class DAppClient extends Client {
       return false
     }
 
-    return true // WalletConnect: unchanged, see isActiveWallet
+    // WalletConnect: once a WalletConnect account is stored, only its session
+    // (senderId = session topic) counts as paired. With none stored there is
+    // nothing to confuse the sender with, so a disconnect still resets state.
+    const accounts = (await this.accountManager.getAccounts()).filter(
+      (account) => account.origin.type === Origin.WALLETCONNECT
+    )
+
+    return accounts.length === 0 || accounts.some((account) => account.senderId === senderId)
   }
 
   /**
