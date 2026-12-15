@@ -510,9 +510,16 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
     const keys = client.session.keys
 
     if (this.preferredSessionTopic !== undefined) {
-      return keys.includes(this.preferredSessionTopic)
-        ? client.session.get(this.preferredSessionTopic)
-        : undefined
+      if (!keys.includes(this.preferredSessionTopic)) {
+        logger.warn(
+          'findSessionToRestore',
+          `Stored WalletConnect session ${this.preferredSessionTopic} not found; a new pairing is needed`
+        )
+
+        return undefined
+      }
+
+      return client.session.get(this.preferredSessionTopic)
     }
 
     return keys.length > 0 ? client.session.get(keys[keys.length - 1]) : undefined

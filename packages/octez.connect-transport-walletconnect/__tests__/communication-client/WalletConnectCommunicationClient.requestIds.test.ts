@@ -4,6 +4,9 @@ import { SessionTypes } from '@walletconnect/types'
 import { BeaconMessageType, NetworkType, SigningType } from '@tezos-x/octez.connect-types'
 import { WalletConnectCommunicationClient } from '../../src/communication-client/WalletConnectCommunicationClient'
 
+// Read lazily by the mocked logger, so it may be declared after the hoisted mock.
+const mockLoggerWarn = jest.fn()
+
 jest.mock('@tezos-x/octez.connect-core', () => {
   const actual = jest.requireActual('@tezos-x/octez.connect-core')
   return {
@@ -11,7 +14,7 @@ jest.mock('@tezos-x/octez.connect-core', () => {
     // const enum: not available at runtime under isolated modules
     ClientEvents: { ...(actual.ClientEvents ?? {}), RESET_STATE: 'RESET_STATE' },
     Logger: jest.fn().mockImplementation(() => ({
-      warn: jest.fn(),
+      warn: (...args: unknown[]) => mockLoggerWarn(...args),
       error: jest.fn(),
       debug: jest.fn(),
       log: jest.fn(),
@@ -609,6 +612,17 @@ describe('session restore is bound to the active account', () => {
     expect(client.currentSession()?.topic).toBe('topic-newest')
   })
 
+  const expectStoredSessionWarning = (topic: string) => {
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      'findSessionToRestore',
+      expect.stringContaining(topic)
+    )
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      'findSessionToRestore',
+      expect.stringContaining('new pairing is needed')
+    )
+  }
+
   it('init does not adopt an unrelated session when the stored one is gone', async () => {
     const { client, signClient } = prepare(['topic-other', 'topic-newest'])
     client.setPreferredSessionTopic('topic-stored')
@@ -617,6 +631,7 @@ describe('session restore is bound to the active account', () => {
 
     expect(client.currentSession()).toBeUndefined()
     expect(signClient.connect).toHaveBeenCalledTimes(1)
+    expectStoredSessionWarning('topic-stored')
   })
 
   it('refreshState restores the stored session when it is not the newest', async () => {
@@ -643,5 +658,6 @@ describe('session restore is bound to the active account', () => {
     await (client as any).refreshState()
 
     expect(client.currentSession()).toBeUndefined()
+    expectStoredSessionWarning('topic-stored')
   })
 })

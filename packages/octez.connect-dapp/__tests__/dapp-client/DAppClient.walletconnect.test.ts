@@ -156,4 +156,91 @@ describe('DAppClient binds WalletConnect session restore to the active account',
     expect(fake.setPreferredSessionTopic).toHaveBeenCalledWith('topic-active')
     await client.destroy()
   })
+
+  describe('init() after a page reload', () => {
+    // Stores an active account, then builds a fresh client over the same
+    // storage, as a page reload does.
+    const reloadedClient = async (origin?: Origin) => {
+      localStorage.clear()
+      jest.spyOn(DAppClient.prototype, 'initInternalTransports').mockResolvedValue(undefined)
+      const options = { name: 'test-dapp', disableDefaultEvents: true, disableWalletConnect: true }
+      if (origin !== undefined) {
+        const seed = new DAppClient(options)
+        await seed.subscribeToEvent(BeaconEvent.ACTIVE_ACCOUNT_SET, () => undefined)
+        await (seed as any).onNewAccount(
+          message('permission_response', 'topic-active', await makeAccount('wc-reload')),
+          { origin, id: 'dapp-listening-key' }
+        )
+        // Not destroyed: destroy() clears the stored account.
+      }
+
+      // Selecting a transport is stubbed from the start, so loading the stored
+      // account in the constructor leaves init() to pick the transport.
+      const setTransport = jest
+        .spyOn(DAppClient.prototype as any, 'setTransport')
+        .mockResolvedValue(undefined)
+      const client = new DAppClient(options)
+      await (client as any).activeAccountLoaded
+      const fake = {
+        setPreferredSessionTopic: jest.fn(),
+        listenForNewPeer: jest.fn().mockResolvedValue(undefined),
+        getPairingRequestInfo: jest.fn().mockResolvedValue({}),
+        stopListeningForNewPeers: jest.fn().mockResolvedValue(undefined),
+        connectionStatus: 'CONNECTED'
+      }
+      ;(client as any).walletConnectTransport = fake
+      ;(client as any).p2pTransport = {
+        connect: jest.fn().mockResolvedValue(undefined),
+        listenForNewPeer: jest.fn().mockResolvedValue(undefined),
+        getPairingRequestInfo: jest.fn().mockResolvedValue({}),
+        stopListeningForNewPeers: jest.fn().mockResolvedValue(undefined)
+      }
+      ;(client as any).postMessageTransport = {
+        connect: jest.fn().mockResolvedValue(undefined),
+        listenForNewPeer: jest.fn().mockResolvedValue(undefined),
+        getPairingRequestInfo: jest.fn().mockResolvedValue({}),
+        stopListeningForNewPeers: jest.fn().mockResolvedValue(undefined)
+      }
+      setTransport.mockClear()
+
+      return { client, fake, setTransport }
+    }
+
+    it('binds the stored WalletConnect account topic before the transport is selected', async () => {
+      const { client, fake, setTransport } = await reloadedClient(Origin.WALLETCONNECT)
+
+      await client.init()
+
+      // The constructor also starts init() once the stored account is loaded,
+      // so the call may happen more than once; every call carries the same topic.
+      expect(fake.setPreferredSessionTopic).toHaveBeenCalled()
+      for (const call of fake.setPreferredSessionTopic.mock.calls) {
+        expect(call).toEqual(['topic-active'])
+      }
+      expect(setTransport).toHaveBeenCalledWith(fake)
+      expect(fake.setPreferredSessionTopic.mock.invocationCallOrder[0]).toBeLessThan(
+        setTransport.mock.invocationCallOrder[0]
+      )
+    })
+
+    it('does not bind a topic when the stored account is not WalletConnect', async () => {
+      const { client, fake, setTransport } = await reloadedClient(Origin.P2P)
+
+      await client.init()
+
+      expect(setTransport).toHaveBeenCalledTimes(1)
+      expect(setTransport).not.toHaveBeenCalledWith(fake)
+      expect(fake.setPreferredSessionTopic).not.toHaveBeenCalled()
+    })
+
+    it('does not bind a topic when no account is stored', async () => {
+      const { client, fake } = await reloadedClient(undefined)
+      // Without an account init() waits for a new peer instead of restoring.
+      void client.init()
+      await new Promise((resolve) => setTimeout(resolve, 100))
+
+      expect(await client.getActiveAccount()).toBeUndefined()
+      expect(fake.setPreferredSessionTopic).not.toHaveBeenCalled()
+    })
+  })
 })
