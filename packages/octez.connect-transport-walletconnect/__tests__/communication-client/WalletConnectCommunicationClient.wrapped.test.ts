@@ -580,4 +580,42 @@ describe('account change (session_update)', () => {
       publicKey: 'edpkA'
     })
   })
+
+  it('keeps the current account and network when the update is refused', async () => {
+    const client = new WalletConnectCommunicationClient(wcOptions, isLeader)
+    const session = makeSession(['tezos:mainnet:addr_of_edpkA', 'tezos:ghostnet:addr_of_edpkB'])
+    ;(client as any).session = session
+    ;(client as any).activeAccountOrPbk = 'addr_of_edpkA'
+    ;(client as any).activeNetwork = 'mainnet'
+
+    await (client as any).updateActiveAccount(
+      ['tezos:ghostnet:addr_of_edpkB', 'tezos:ghostnet:edpkOther'],
+      session
+    )
+    expect(await client.getAccountOrPK()).toBe('addr_of_edpkA')
+    expect(client.getActiveNetwork()).toBe('mainnet')
+
+    await (client as any).updateActiveAccount(
+      ['tezos:ghostnet:addr_of_edpkB', 'tezos:ghostnet:edpkB'],
+      session
+    )
+    expect(await client.getAccountOrPK()).toBe('addr_of_edpkB')
+    expect(client.getActiveNetwork()).toBe('ghostnet')
+  })
+
+  it('does not set an account when the session closes during the key lookup', async () => {
+    const client = new WalletConnectCommunicationClient(wcOptions, isLeader)
+    const session = makeSession(['tezos:mainnet:addr_of_edpkA'])
+    ;(client as any).session = session
+    const { parsed } = await captureNotifications(client)
+    jest.spyOn(client as any, 'fetchAccounts').mockImplementation(async () => {
+      ;(client as any).clearState()
+      return [{ algo: 'ed25519', address: 'addr_of_edpkA', pubkey: 'edpkA' }]
+    })
+
+    await (client as any).updateActiveAccount(['tezos:mainnet:addr_of_edpkA'], session)
+
+    expect((client as any).activeAccountOrPbk).toBeUndefined()
+    expect(parsed()).toEqual([])
+  })
 })
