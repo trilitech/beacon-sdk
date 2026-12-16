@@ -228,6 +228,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
    * session is restored; when undefined (nothing stored) the newest session is.
    */
   private preferredSessionTopic: string | undefined
+  private refreshPreferredSessionTopic: (() => Promise<string | undefined>) | undefined
 
   /**
    * Extra networks the dApp asked to include in the next session proposal
@@ -307,7 +308,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
     await this.closeSignClient()
 
     const client = (await this.getSignClient())!
-    const restoredSession = this.findSessionToRestore(client)
+    const restoredSession = await this.findSessionToRestore(client)
 
     if (restoredSession) {
       // Validate session is not stale
@@ -506,7 +507,20 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
    * active account) only that session qualifies; an unrelated live session is
    * never adopted. Without one, the newest session is used.
    */
-  private findSessionToRestore(client: Client): SessionTypes.Struct | undefined {
+  private async findSessionToRestore(client: Client): Promise<SessionTypes.Struct | undefined> {
+    // The stored account may point to a newer session than the topic we were
+    // given (another tab re-paired the same address): re-read it first.
+    if (this.refreshPreferredSessionTopic) {
+      try {
+        const current = await this.refreshPreferredSessionTopic()
+        if (current !== undefined) {
+          this.preferredSessionTopic = current
+        }
+      } catch (error) {
+        logger.warn('findSessionToRestore', 'could not re-read the stored session topic', error)
+      }
+    }
+
     const keys = client.session.keys
 
     if (this.preferredSessionTopic !== undefined) {
@@ -526,8 +540,12 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
   }
 
   /** Bind session restore to the session of the dApp's active account. */
-  public setPreferredSessionTopic(topic: string | undefined): void {
+  public setPreferredSessionTopic(
+    topic: string | undefined,
+    refresh?: () => Promise<string | undefined>
+  ): void {
     this.preferredSessionTopic = topic
+    this.refreshPreferredSessionTopic = refresh
   }
 
   /** Is a session event about the session this client holds or is restoring? */
@@ -1098,7 +1116,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
       throw new Error('Failed to connect to the relayer.')
     }
 
-    const restoredSession = this.findSessionToRestore(signClient)
+    const restoredSession = await this.findSessionToRestore(signClient)
 
     if (restoredSession) {
       // Validate session is not stale

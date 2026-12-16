@@ -128,6 +128,71 @@ describe('DAppClient WalletConnect session checks', () => {
   })
 })
 
+describe('DAppClient WalletConnect session checks with stale or missing active account', () => {
+  afterEach(() => jest.restoreAllMocks())
+
+  it('honours "disconnect" from a new session when there is no active account', async () => {
+    const { client, send, closed } = await connectedWcDapp()
+    // Logout: the active account is cleared, the stored accounts stay.
+    ;(client as any)._activeAccount = { promise: Promise.resolve(undefined) }
+    ;(client as any)._transport.resolve(undefined)
+    expect((await (client as any).accountManager.getAccounts()).length).toBe(1)
+
+    await send(message('disconnect', 'topic-new-pairing'))
+
+    expect(closed.count).toBe(1)
+    await client.destroy()
+  })
+
+  it('still ignores "change account" from an unknown session when there is no active account', async () => {
+    const { client, second, send, activeAddress } = await connectedWcDapp()
+    ;(client as any)._activeAccount = { promise: Promise.resolve(undefined) }
+
+    await send(message('change_account_request', 'topic-new-pairing', second))
+
+    expect(await activeAddress()).toBeUndefined()
+    await client.destroy()
+  })
+
+  it('applies "change account" from the session stored for the active account', async () => {
+    const { client, second, send, activeAddress } = await connectedWcDapp()
+    // Another tab replaced the session for the same address: only the stored
+    // account carries the new topic, the in-memory copy is stale.
+    const active = (await client.getActiveAccount())!
+    await (client as any).accountManager.addAccount({ ...active, senderId: 'topic-replaced' })
+
+    await send(message('change_account_request', 'topic-replaced', second))
+
+    expect(await activeAddress()).toBe(second.address)
+    await client.destroy()
+  })
+
+  it('ignores "change account" from the replaced session', async () => {
+    const { client, first, second, send, activeAddress } = await connectedWcDapp()
+    const active = (await client.getActiveAccount())!
+    await (client as any).accountManager.addAccount({ ...active, senderId: 'topic-replaced' })
+
+    await send(message('change_account_request', 'topic-active', second))
+
+    expect(await activeAddress()).toBe(first.address)
+    await client.destroy()
+  })
+
+  it('gives the transport a getter that returns the stored session topic', async () => {
+    const { client } = await connectedWcDapp()
+    const setPreferredSessionTopic = jest.fn()
+    ;(client as any).walletConnectTransport = { setPreferredSessionTopic }
+    const active = (await client.getActiveAccount())!
+
+    ;(client as any).bindWalletConnectSession(active)
+    await (client as any).accountManager.addAccount({ ...active, senderId: 'topic-replaced' })
+
+    expect(setPreferredSessionTopic.mock.calls[0][0]).toBe('topic-active')
+    expect(await setPreferredSessionTopic.mock.calls[0][1]()).toBe('topic-replaced')
+    await client.destroy()
+  })
+})
+
 describe('DAppClient binds WalletConnect session restore to the active account', () => {
   afterEach(() => jest.restoreAllMocks())
 
@@ -153,7 +218,7 @@ describe('DAppClient binds WalletConnect session restore to the active account',
     await client.setActiveAccount(account)
 
     expect(account.senderId).toBe('topic-active')
-    expect(fake.setPreferredSessionTopic).toHaveBeenCalledWith('topic-active')
+    expect(fake.setPreferredSessionTopic).toHaveBeenCalledWith('topic-active', expect.any(Function))
     await client.destroy()
   })
 
@@ -215,7 +280,7 @@ describe('DAppClient binds WalletConnect session restore to the active account',
       // so the call may happen more than once; every call carries the same topic.
       expect(fake.setPreferredSessionTopic).toHaveBeenCalled()
       for (const call of fake.setPreferredSessionTopic.mock.calls) {
-        expect(call).toEqual(['topic-active'])
+        expect(call).toEqual(['topic-active', expect.any(Function)])
       }
       expect(setTransport).toHaveBeenCalledWith(fake)
       expect(fake.setPreferredSessionTopic.mock.invocationCallOrder[0]).toBeLessThan(

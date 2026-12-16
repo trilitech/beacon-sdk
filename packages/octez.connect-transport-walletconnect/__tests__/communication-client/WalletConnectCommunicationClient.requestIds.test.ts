@@ -643,6 +643,37 @@ describe('session restore is bound to the active account', () => {
     expect(client.currentSession()?.topic).toBe('topic-stored')
   })
 
+  it('refreshState restores the session now stored for the account, not the stale topic', async () => {
+    const { client } = prepare(['topic-newest'])
+    // Another tab replaced the session for the same address.
+    client.setPreferredSessionTopic('topic-old', async () => 'topic-newest')
+
+    await (client as any).refreshState()
+
+    expect(client.currentSession()?.topic).toBe('topic-newest')
+  })
+
+  it('refreshState keeps the given topic when the stored one cannot be read', async () => {
+    const { client } = prepare(['topic-stored', 'topic-newest'])
+    client.setPreferredSessionTopic('topic-stored', async () => {
+      throw new Error('storage unavailable')
+    })
+
+    await (client as any).refreshState()
+
+    expect(client.currentSession()?.topic).toBe('topic-stored')
+  })
+
+  it('refreshState still warns and does not adopt another session when the stored topic is gone too', async () => {
+    const { client } = prepare(['topic-other'])
+    client.setPreferredSessionTopic('topic-old', async () => 'topic-newer')
+
+    await (client as any).refreshState()
+
+    expect(client.currentSession()).toBeUndefined()
+    expectStoredSessionWarning('topic-newer')
+  })
+
   it('refreshState restores the newest session when nothing is stored', async () => {
     const { client } = prepare(['topic-stored', 'topic-newest'])
 

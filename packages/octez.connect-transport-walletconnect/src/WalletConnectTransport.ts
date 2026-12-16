@@ -59,8 +59,11 @@ export class WalletConnectTransport<
    * Bind session restore to the session of the dApp's active account (its
    * `senderId`, which is the session topic). Call before `connect()`.
    */
-  public setPreferredSessionTopic(topic: string | undefined): void {
-    this.client.setPreferredSessionTopic(topic)
+  public setPreferredSessionTopic(
+    topic: string | undefined,
+    refresh?: () => Promise<string | undefined>
+  ): void {
+    this.client.setPreferredSessionTopic(topic, refresh)
   }
 
   /**

@@ -1000,7 +1000,7 @@ export class DAppClient extends Client {
           } else if (origin === Origin.P2P) {
             resolve(await super.init(this.p2pTransport))
           } else if (origin === Origin.WALLETCONNECT && this.walletConnectTransport) {
-            this.walletConnectTransport.setPreferredSessionTopic(activeAccount.senderId)
+            this.bindWalletConnectSession(activeAccount)
             resolve(await super.init(this.walletConnectTransport))
           } else {
             // The persisted active account was paired over WalletConnect but WC
@@ -1289,7 +1289,7 @@ export class DAppClient extends Client {
       } else if (origin === Origin.P2P) {
         await this.setTransport(this.p2pTransport)
       } else if (origin === Origin.WALLETCONNECT && this.walletConnectTransport) {
-        this.walletConnectTransport.setPreferredSessionTopic(account.senderId)
+        this.bindWalletConnectSession(account)
         await this.setTransport(this.walletConnectTransport)
         this.walletConnectTransport.forceUpdate('INIT')
       } else if (origin === Origin.WALLETCONNECT) {
@@ -3568,6 +3568,19 @@ export class DAppClient extends Client {
   }
 
   /**
+   * Bind the transport's session restore to the WalletConnect session behind
+   * the account. The getter re-reads the stored account, since another tab may
+   * have replaced the session for the same address.
+   */
+  private bindWalletConnectSession(account: AccountInfo): void {
+    this.walletConnectTransport?.setPreferredSessionTopic(account.senderId, async () => {
+      const stored = await this.accountManager.getAccount(account.accountIdentifier)
+
+      return stored?.senderId
+    })
+  }
+
+  /**
    * Is this message from the wallet behind the active account? Over P2P the
    * senderId is already bound to the decrypting key (see handleResponse).
    */
@@ -3581,9 +3594,14 @@ export class DAppClient extends Client {
     if (connectionInfo.origin === Origin.WALLETCONNECT) {
       // The WalletConnect transport stamps messages with the session topic as
       // senderId; its connection id is the dApp's own listening key.
-      return Boolean(
-        active && active.origin.type === Origin.WALLETCONNECT && active.senderId === senderId
-      )
+      if (!active || active.origin.type !== Origin.WALLETCONNECT) {
+        return false
+      }
+      // Another tab may have replaced the session for the same address: the
+      // stored account is current, the in-memory copy can be stale.
+      const stored = await this.accountManager.getAccount(active.accountIdentifier)
+
+      return (stored?.senderId ?? active.senderId) === senderId
     }
 
     return Boolean(
@@ -3638,13 +3656,21 @@ export class DAppClient extends Client {
     connectionInfo: ConnectionContext,
     handleDisconnect: (end?: boolean) => Promise<void>
   ): Promise<void> {
+    await this.activeAccountLoaded
+    const active = await this.getActiveAccount()
+    if (connectionInfo.origin === Origin.WALLETCONNECT && !active) {
+      // No active account (e.g. after a logout, with older accounts still
+      // stored): a disconnect from a freshly paired session must still reset
+      // the dApp. This only affects the reset path, not change-account.
+      await handleDisconnect(true)
+
+      return
+    }
     if (!(await this.isPairedWallet(senderId, connectionInfo))) {
       logger.warn('handleResponse', 'ignoring disconnect from an unknown wallet')
 
       return
     }
-    await this.activeAccountLoaded
-    const active = await this.getActiveAccount()
     const endSession = !active || (await this.isActiveWallet(senderId, connectionInfo))
     await handleDisconnect(endSession)
   }
