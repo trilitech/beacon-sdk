@@ -272,6 +272,127 @@ describe('WalletClient', () => {
     })
   })
 
+  describe('removePeer() / removeAllPeers()', () => {
+    const peerA = { id: 'p1', senderId: 'sender-A', publicKey: 'pk-A', version: '3' } as any
+    const peerB = { id: 'p2', senderId: 'sender-B', publicKey: 'pk-B', version: '3' } as any
+    const permissionOf = (peer: any) => ({
+      accountIdentifier: `account-${peer.senderId}`,
+      appMetadata: { senderId: peer.senderId }
+    })
+
+    // What happened, in order
+    let events: string[]
+    let send: jest.SpyInstance
+
+    beforeEach(() => {
+      events = []
+      const transport = {
+        getPeers: jest.fn().mockResolvedValue([peerA, peerB]),
+        removePeer: jest.fn(async (peer: any) => {
+          events.push(`removed ${peer.publicKey}`)
+        }),
+        removeAllPeers: jest.fn(async () => {
+          events.push('removed all')
+        })
+      }
+      jest.spyOn(client as any, 'transport', 'get').mockReturnValue(Promise.resolve(transport))
+
+      const permissionManager = (client as any).permissionManager
+      permissionManager.getPermissions.mockResolvedValue([permissionOf(peerA), permissionOf(peerB)])
+      permissionManager.removePermissions.mockImplementation(async (ids: string[]) => {
+        events.push(`permissions removed ${ids.join(',')}`)
+      })
+
+      // Takes a few turns, so a removal that does not wait for it is recorded first
+      send = jest.spyOn(client as any, 'sendDisconnectToPeer').mockImplementation(async (peer) => {
+        for (let i = 0; i < 20; i++) {
+          await Promise.resolve()
+        }
+        events.push(`told ${(peer as any).publicKey}`)
+      })
+    })
+
+    afterEach(() => {
+      jest.useRealTimers()
+    })
+
+    it('removePeer tells the dApp first, then removes it', async () => {
+      await client.removePeer(peerA, true)
+
+      expect(events).toEqual(['told pk-A', 'removed pk-A', 'permissions removed account-sender-A'])
+    })
+
+    it('neither method tells the dApp by default', async () => {
+      await client.removePeer(peerA)
+      await client.removeAllPeers()
+
+      expect(send).not.toHaveBeenCalled()
+      expect(events).toEqual([
+        'removed pk-A',
+        'permissions removed account-sender-A',
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+    })
+
+    it('removePeer still removes the dApp when the send fails, then reports the failure', async () => {
+      send.mockImplementation(async () => {
+        events.push('send failed')
+        throw new Error('relay down')
+      })
+
+      await expect(client.removePeer(peerA, true)).rejects.toThrow('relay down')
+
+      expect(events).toEqual([
+        'send failed',
+        'removed pk-A',
+        'permissions removed account-sender-A'
+      ])
+    })
+
+    it('removePeer still removes the dApp when the send never finishes', async () => {
+      jest.useFakeTimers()
+      send.mockReturnValue(new Promise(() => {}))
+
+      client.removePeer(peerA, true).catch(() => {})
+      await jest.advanceTimersByTimeAsync(4999)
+      expect(events).toEqual([])
+
+      await jest.advanceTimersByTimeAsync(1)
+      expect(events).toEqual(['removed pk-A', 'permissions removed account-sender-A'])
+    })
+
+    it('removeAllPeers tells every dApp first, then removes them', async () => {
+      await client.removeAllPeers(true)
+
+      expect(events).toEqual([
+        'told pk-A',
+        'told pk-B',
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+    })
+
+    it('removeAllPeers: one failing dApp does not stop the others', async () => {
+      const tell = send.getMockImplementation()!
+      send.mockImplementation(async (peer: any) => {
+        if (peer === peerA) {
+          throw new Error('relay down')
+        }
+
+        return tell(peer)
+      })
+
+      await expect(client.removeAllPeers(true)).rejects.toThrow('relay down')
+
+      expect(events).toEqual([
+        'told pk-B',
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+    })
+  })
+
   describe('handleResponse() disconnect', () => {
     // Two paired peers. `publicKey` is what the transport uses as `connectionContext.id`
     // for the P2P and WalletConnect transports.

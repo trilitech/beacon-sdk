@@ -55,6 +55,9 @@ import { WalletClientOptions } from './WalletClientOptions'
 
 const logger = new Logger('WalletClient')
 
+/** How long removing a dApp waits for the disconnect message before it goes ahead anyway. */
+const DISCONNECT_SEND_TIMEOUT_MS = 5000
+
 /**
  * @publicapi
  *
@@ -428,6 +431,12 @@ export class WalletClient extends Client {
     return this.permissionManager.getPermission(accountIdentifier)
   }
 
+  /**
+   * Removes a single permission. This does not tell the dApp and does not end the session.
+   *
+   * When the last permission of a dApp is removed, the session should end too: call
+   * `removePeer(peer, true)`, which tells the dApp and removes it with its permissions.
+   */
   public async removePermission(accountIdentifier: string, senderId: string): Promise<void> {
     return this.permissionManager.removePermission(accountIdentifier, senderId)
   }
@@ -516,34 +525,71 @@ export class WalletClient extends Client {
     return (await this.transport).addPeer(await this.getPeerInfo(peer), sendPairingResponse)
   }
 
+  /**
+   * Removes a dApp and its permissions.
+   *
+   * With `sendDisconnectToPeer`, the dApp is told first and removed afterwards. It is removed even
+   * if the send fails or takes longer than 5 seconds. The returned promise still waits for the send
+   * and rejects if it fails, after the removal. Resolving does not prove that the dApp got the
+   * message: the P2P transport only logs a message that the relay refuses.
+   *
+   * @param peer The dApp to remove
+   * @param sendDisconnectToPeer Whether to tell the dApp that the session has ended
+   */
   public async removePeer(
     peer: ExtendedP2PPairingResponse,
     sendDisconnectToPeer: boolean = false
   ): Promise<void> {
-    const removePeerResult = (await this.transport).removePeer(peer)
+    const transport = await this.transport
+    const disconnects = sendDisconnectToPeer ? [this.sendDisconnectToPeer(peer, transport)] : []
+    await this.waitForDisconnects(disconnects)
+
+    const removePeerResult = transport.removePeer(peer)
 
     await this.removePermissionsForPeers([peer])
-
-    if (sendDisconnectToPeer) {
-      await this.sendDisconnectToPeer(peer)
-    }
-
-    return removePeerResult
+    await removePeerResult
+    await Promise.all(disconnects)
   }
 
+  /**
+   * Removes all dApps and their permissions. `sendDisconnectToPeers` works as in `removePeer`; a
+   * dApp that cannot be told does not stop the others from being told or removed.
+   *
+   * @param sendDisconnectToPeers Whether to tell the dApps that the session has ended
+   */
   public async removeAllPeers(sendDisconnectToPeers: boolean = false): Promise<void> {
-    const peers: ExtendedP2PPairingResponse[] = await (await this.transport).getPeers()
-    const removePeerResult = (await this.transport).removeAllPeers()
+    const transport = await this.transport
+    const disconnects = sendDisconnectToPeers
+      ? (await transport.getPeers()).map(async (peer) => this.sendDisconnectToPeer(peer, transport))
+      : []
+    await this.waitForDisconnects(disconnects)
+
+    // Read after the wait: a dApp paired in the meantime is removed too, so its permissions must go
+    const peers: ExtendedP2PPairingResponse[] = await transport.getPeers()
+    const removePeerResult = transport.removeAllPeers()
 
     await this.removePermissionsForPeers(peers)
+    await removePeerResult
+    await Promise.all(disconnects)
+  }
 
-    if (sendDisconnectToPeers) {
-      const disconnectPromises = peers.map((peer) => this.sendDisconnectToPeer(peer))
-
-      await Promise.all(disconnectPromises)
+  /**
+   * Waits until every disconnect message was sent or failed, but not longer than
+   * `DISCONNECT_SEND_TIMEOUT_MS`: with the relay down a send can stay pending forever, and that
+   * must not keep the dApp from being removed. Never rejects.
+   */
+  private async waitForDisconnects(disconnects: Promise<void>[]): Promise<void> {
+    if (disconnects.length === 0) {
+      return
     }
 
-    return removePeerResult
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, DISCONNECT_SEND_TIMEOUT_MS)
+    })
+
+    await Promise.race([Promise.allSettled(disconnects), timeout])
+    clearTimeout(timer)
   }
 
   private async removePermissionsForPeers(
