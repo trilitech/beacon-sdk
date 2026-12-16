@@ -134,9 +134,14 @@ describe('permission responses: public key matches address', () => {
   })
 
   describe('permissionRequest', () => {
-    const run = async (accounts: Record<string, unknown>, walletType?: string) => {
+    const run = async (
+      accounts: Record<string, unknown>,
+      walletType?: string,
+      blockchainIdentifier = 'tezos',
+      blockchainData?: Record<string, unknown>
+    ) => {
       const client = newClient()
-      const tezosData = {
+      const tezosData = blockchainData ?? {
         accounts,
         scopes: ['operation_request', 'sign'],
         ...(walletType ? { walletType } : {})
@@ -147,7 +152,7 @@ describe('permission responses: public key matches address', () => {
           senderId: 'sender',
           message: {
             type: BeaconMessageType.PermissionResponse,
-            blockchainIdentifier: 'tezos',
+            blockchainIdentifier,
             blockchainData: tezosData
           }
         },
@@ -166,11 +171,26 @@ describe('permission responses: public key matches address', () => {
         .mockImplementation(async (a: any) => {
           added.push(...a)
         })
-      const tezos = (client as any).blockchains.get('tezos')
-      jest.spyOn(tezos, 'handleResponse').mockResolvedValue(undefined)
+      let chain = (client as any).blockchains.get(blockchainIdentifier)
+      if (!chain) {
+        // Parser shaped like the Substrate / Sapling ones: entries pass through as sent.
+        chain = {
+          getAccountInfosFromPermissionResponse: async (r: any) =>
+            r.blockchainData.accounts.map((a: any) => ({ ...a, scopes: [] })),
+          handleResponse: async () => undefined,
+          getWalletLists: async () => ({
+            extensionList: [],
+            desktopList: [],
+            webList: [],
+            iOSList: []
+          })
+        }
+        ;(client as any).blockchains.set(blockchainIdentifier, chain)
+      }
+      jest.spyOn(chain, 'handleResponse').mockResolvedValue(undefined)
       const outcome = await client
         .permissionRequest({
-          blockchainIdentifier: 'tezos',
+          blockchainIdentifier,
           type: BeaconMessageType.PermissionRequest,
           blockchainData: {}
         } as any)
@@ -203,6 +223,28 @@ describe('permission responses: public key matches address', () => {
       })
       expect(outcome).toContain(EMPTY_MESSAGE)
       expect(added).toEqual([])
+    })
+
+    it('stores a Substrate-shaped account unchanged', async () => {
+      const entry = {
+        accountId: 'sub-1',
+        address: '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY',
+        publicKey: '0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d'
+      }
+      const { outcome, added } = await run({}, undefined, 'substrate', { accounts: [entry], scopes: [] })
+      expect(outcome).toBe('ok')
+      expect(added.map((a) => [a.address, a.publicKey])).toEqual([[entry.address, entry.publicKey]])
+    })
+
+    it('stores a Sapling-shaped account unchanged', async () => {
+      const entry = {
+        accountId: 'sap-1',
+        address: 'zet1n4XpEYqRQbpyT4XKZfFXAEfhoUQRyyEfw',
+        publicKey: 'viewing-key-not-a-tezos-key'
+      }
+      const { outcome, added } = await run({}, undefined, 'tezos-sapling', { accounts: [entry], scopes: [] })
+      expect(outcome).toBe('ok')
+      expect(added.map((a) => [a.address, a.publicKey])).toEqual([[entry.address, entry.publicKey]])
     })
 
     it('exempts abstracted accounts', async () => {

@@ -1681,6 +1681,7 @@ export class DAppClient extends Client {
     )
     const keyCheckedAccountInfos = await this.dropAccountsWithMismatchedKey(
       partialAccountInfos,
+      input.blockchainIdentifier,
       connectionInfo.origin,
       (response.message.blockchainData as { walletType?: string }).walletType
     )
@@ -3490,16 +3491,20 @@ export class DAppClient extends Client {
    * account. An entry that has both fields but whose key does not derive the
    * address, or whose key cannot be parsed, is dropped with a warning; the
    * callers then fail with EMPTY_PERMISSION_ACCOUNTS_MESSAGE if none is left.
-   * Entries with only one of the two fields, abstracted accounts (whose
-   * address is a contract) and WalletConnect (checked in its transport) are
-   * kept as they are. This is the one place to add further exemptions.
+   * Entries with only one of the two fields, other blockchains (their keys
+   * and addresses follow other rules), abstracted accounts (whose address is
+   * a contract) and WalletConnect (checked in its transport) are kept as they
+   * are. This is the one place to add further exemptions.
    */
   private async dropAccountsWithMismatchedKey<T extends { address?: string; publicKey?: string }>(
     entries: T[],
+    blockchainIdentifier: string,
     origin: Origin,
     walletType: string | undefined
   ): Promise<T[]> {
-    if (origin === Origin.WALLETCONNECT || walletType === 'abstracted_account') {
+    if (
+      blockchainIdentifier !== 'tezos' ||
+      origin === Origin.WALLETCONNECT || walletType === 'abstracted_account') {
       return entries
     }
 
@@ -3572,6 +3577,7 @@ export class DAppClient extends Client {
 
     const keyCheckedPartials = await this.dropAccountsWithMismatchedKey(
       partials,
+      'tezos',
       connectionInfo.origin,
       message.walletType
     )
