@@ -12,6 +12,7 @@ import {
   type PermissionScope
 } from '@tezos-x/octez.connect-types'
 import { assertSignPayloadConsistent, SignPayloadConsistencyError } from '@tezos-x/octez.connect-utils'
+import { parseOperationNumber } from '../wallet/operationNumbers'
 
 import type {
   UIRequest,
@@ -113,13 +114,33 @@ function toUISignRequest(message: SignPayloadRequestOutput): UISignRequest {
   }
 }
 
+const NUMBER_FIELDS = ['amount', 'fee', 'gas_limit', 'storage_limit', 'balance'] as const
+
 function toUIOperationRequest(message: OperationRequestOutput): UIOperationRequest {
+  // Check the number fields when the request arrives, so that a bad one is refused with an error
+  // the dApp receives. Each one is kept as a digit string, or left unset when empty: the modal
+  // shows it and the wallet signs it as the same value.
+  let operations: TezosOperation[]
+  try {
+    operations = ((message.operationDetails as TezosOperation[]) || []).map((op) => {
+      const checked: Record<string, unknown> = { ...op }
+      for (const field of NUMBER_FIELDS) {
+        const value = parseOperationNumber(field, checked[field])
+        checked[field] = value === undefined ? undefined : String(value)
+      }
+
+      return checked as unknown as TezosOperation
+    })
+  } catch (error) {
+    throw new RequestRefusedError((error as Error).message, BeaconErrorType.PARAMETERS_INVALID_ERROR)
+  }
+
   return {
     id: message.id,
     type: 'operation',
     appName: message.appMetadata?.name || 'Unknown App',
     appIcon: message.appMetadata?.icon,
-    operations: (message.operationDetails as TezosOperation[]) || [],
+    operations,
     // `network` is a Network object, or a CAIP-2 chain id string on the multi-network path.
     network:
       typeof message.network === 'string'
