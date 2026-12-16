@@ -1679,11 +1679,16 @@ export class DAppClient extends Client {
       response.message,
       walletPeerVersionV3
     )
+    const keyCheckedAccountInfos = await this.dropAccountsWithMismatchedKey(
+      partialAccountInfos,
+      connectionInfo.origin,
+      (response.message.blockchainData as { walletType?: string }).walletType
+    )
 
     const blockchainDataScopes = (
       response.message.blockchainData as { scopes?: PermissionScope[] }
     ).scopes
-    const accountInfos: AccountInfo[] = partialAccountInfos.map(
+    const accountInfos: AccountInfo[] = keyCheckedAccountInfos.map(
       (p) =>
         ({
           accountIdentifier: p.accountId,
@@ -3479,6 +3484,45 @@ export class DAppClient extends Client {
     return notificationResponse.json()
   }
 
+  /**
+   * Keep only the entries of a permission response whose address is derived
+   * from the public key they carry, as `onNewAccount` requires for a single
+   * account. An entry that has both fields but whose key does not derive the
+   * address, or whose key cannot be parsed, is dropped with a warning; the
+   * callers then fail with EMPTY_PERMISSION_ACCOUNTS_MESSAGE if none is left.
+   * Entries with only one of the two fields, abstracted accounts (whose
+   * address is a contract) and WalletConnect (checked in its transport) are
+   * kept as they are. This is the one place to add further exemptions.
+   */
+  private async dropAccountsWithMismatchedKey<T extends { address?: string; publicKey?: string }>(
+    entries: T[],
+    origin: Origin,
+    walletType: string | undefined
+  ): Promise<T[]> {
+    if (origin === Origin.WALLETCONNECT || walletType === 'abstracted_account') {
+      return entries
+    }
+
+    const kept: T[] = []
+    for (const entry of entries) {
+      if (!entry.address || !entry.publicKey) {
+        kept.push(entry)
+        continue
+      }
+      const derived = await getAddressFromPublicKey(entry.publicKey).catch(() => undefined)
+      if (derived === entry.address) {
+        kept.push(entry)
+      } else {
+        logger.warn(
+          'dropAccountsWithMismatchedKey',
+          `Dropping account "${entry.address}": its public key does not match the address`
+        )
+      }
+    }
+
+    return kept
+  }
+
   // Delegate the per-network unpacking to the Tezos blockchain plug-in (the
   // single owner of the v4 fanout shape) and enrich each returned record with
   // the envelope-level AccountInfo metadata that the parser doesn't see.
@@ -3526,8 +3570,14 @@ export class DAppClient extends Client {
 
     const walletKey = (await this.storage.get(StorageKey.LAST_SELECTED_WALLET))?.key
 
+    const keyCheckedPartials = await this.dropAccountsWithMismatchedKey(
+      partials,
+      connectionInfo.origin,
+      message.walletType
+    )
+
     return Promise.all(
-      partials.map(async (p) => {
+      keyCheckedPartials.map(async (p) => {
         if (!p.publicKey && !p.address) {
           throw new Error('PublicKey or Address must be defined for multi-network account')
         }
