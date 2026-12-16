@@ -88,6 +88,9 @@ export class WalletClient extends Client {
     ConnectionContext
   ][] = []
 
+  /** Ids of requests whose response is being sent, so a second `respond` cannot answer them. */
+  private readonly respondingTo: Set<string> = new Set()
+
   constructor(config: WalletClientOptions) {
     super({
       storage: config && config.storage ? config.storage : new LocalStorage(),
@@ -375,6 +378,10 @@ export class WalletClient extends Client {
   /**
    * This method sends a response for a specific request back to the DApp
    *
+   * It resolves once the response is sent, which can take a while if the channel to the dApp has to
+   * be opened again. If sending fails it throws and the request stays pending: call `respond` again
+   * with the same response. Do not sign or inject the operation again, it may already be on chain.
+   *
    * @param message The BeaconResponseMessage that will be sent back to the DApp
    */
   public async respond(message: BeaconResponseInputMessage): Promise<void> {
@@ -382,26 +389,48 @@ export class WalletClient extends Client {
     const request = this.pendingRequests.find(
       (pendingRequest) => pendingRequest[0].id === message.id
     )
-    if (!request) {
+    if (!request || this.respondingTo.has(message.id)) {
       throw new Error('No matching request found!')
     }
 
-    this.pendingRequests = this.pendingRequests.filter(
-      (pendingRequest) => pendingRequest[0].id !== message.id
-    )
+    this.respondingTo.add(message.id)
+    try {
+      // The interceptor does not await its callback, so the callback only captures the built
+      // response; it is sent below, where a failure reaches the caller.
+      let response: BeaconMessage | undefined
+      await OutgoingResponseInterceptor.intercept({
+        senderId: await getSenderId(await this.beaconId),
+        request: request[0],
+        message,
+        ownAppMetadata: await this.getOwnAppMetadata(),
+        permissionManager: this.permissionManager,
+        appMetadataManager: this.appMetadataManager,
+        interceptorCallback: (built: BeaconMessage): void => {
+          response = built
+        },
+        blockchains: this.blockchains
+      })
 
-    await OutgoingResponseInterceptor.intercept({
-      senderId: await getSenderId(await this.beaconId),
-      request: request[0],
-      message,
-      ownAppMetadata: await this.getOwnAppMetadata(),
-      permissionManager: this.permissionManager,
-      appMetadataManager: this.appMetadataManager,
-      interceptorCallback: async (response: BeaconMessage): Promise<void> => {
-        await this.respondToMessage(response, request[1])
-      },
-      blockchains: this.blockchains
-    })
+      if (!response) {
+        throw new Error('No response was built, nothing sent')
+      }
+
+      await this.respondToMessage(response, request[1], { throwOnSendError: true })
+      this.removePendingRequest(message.id)
+    } catch (error) {
+      // The matrix client rejects with the relay's response body, which can be empty.
+      throw error instanceof Error
+        ? error
+        : new Error(`Could not send the response: ${JSON.stringify(error)}`)
+    } finally {
+      this.respondingTo.delete(message.id)
+    }
+  }
+
+  private removePendingRequest(id: string): void {
+    this.pendingRequests = this.pendingRequests.filter(
+      (pendingRequest) => pendingRequest[0].id !== id
+    )
   }
 
   public async getAppMetadataList(): Promise<AppMetadata[]> {
@@ -589,7 +618,7 @@ export class WalletClient extends Client {
         // lookup into a request this check never looked at.
         if (typeof inner.blockchainData?.type !== 'string') {
           logger.warn('refuseInconsistentSignRequest', 'non-string blockchainData.type')
-          await this.respond({
+          await this.respondWithRefusal({
             id: request.id,
             type: BeaconMessageType.Error,
             errorType: BeaconErrorType.PARAMETERS_INVALID_ERROR,
@@ -621,7 +650,7 @@ export class WalletClient extends Client {
         throw error
       }
       logger.warn('refuseInconsistentSignRequest', error.reason, error.message)
-      await this.respond({
+      await this.respondWithRefusal({
         id: request.id,
         type: BeaconMessageType.Error,
         errorType:
@@ -632,6 +661,19 @@ export class WalletClient extends Client {
       })
 
       return true
+    }
+  }
+
+  /**
+   * Answers a request the wallet application never sees. Nobody can retry it, so if the send fails
+   * the request is dropped instead of kept.
+   */
+  private async respondWithRefusal(message: BeaconResponseInputMessage): Promise<void> {
+    try {
+      await this.respond(message)
+    } catch (error) {
+      logger.warn('respondWithRefusal', 'could not send the error reply', error)
+      this.removePendingRequest(message.id)
     }
   }
 
@@ -672,7 +714,7 @@ export class WalletClient extends Client {
   private async respondToMessage(
     response: BeaconMessage,
     connectionContext: ConnectionContext,
-    options: { requireKnownPeer?: boolean } = {}
+    options: { requireKnownPeer?: boolean; throwOnSendError?: boolean } = {}
   ): Promise<void> {
     const transport = await this.transport
 
@@ -690,10 +732,11 @@ export class WalletClient extends Client {
 
     const protocolVersion = this.getPeerProtocolVersion(peer)
     const serializedMessage: string = await new Serializer(protocolVersion).serialize(response)
+    const sendOptions = { throwOnSendError: options.throwOnSendError }
     if (connectionContext) {
-      await transport.send(serializedMessage, peer)
+      await transport.send(serializedMessage, peer, sendOptions)
     } else {
-      await transport.send(serializedMessage)
+      await transport.send(serializedMessage, undefined, sendOptions)
     }
   }
 
