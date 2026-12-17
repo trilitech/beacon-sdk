@@ -56,6 +56,17 @@ export class WalletConnectTransport<
   }
 
   /**
+   * Bind session restore to the session of the dApp's active account (its
+   * `senderId`, which is the session topic). Call before `connect()`.
+   */
+  public setPreferredSessionTopic(
+    topic: string | undefined,
+    refresh?: () => Promise<string | undefined>
+  ): void {
+    this.client.setPreferredSessionTopic(topic, refresh)
+  }
+
+  /**
    * Returns a promise that blocks the execution flow when awaited if the transport hasn't resolved yet; otherwise, it returns true.
    */
   waitForResolution(): Promise<boolean> {
