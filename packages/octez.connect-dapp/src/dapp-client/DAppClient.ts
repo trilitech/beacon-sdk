@@ -1698,11 +1698,12 @@ export class DAppClient extends Client {
     const originalData = response.message.blockchainData as {
       accounts?: Record<string, unknown>
     }
+    const originalAccounts = originalData.accounts
     const responseMessage: PermissionResponseV3 =
       keptEntries.length < parsedEntries.length &&
-      originalData.accounts &&
-      typeof originalData.accounts === 'object' &&
-      !Array.isArray(originalData.accounts)
+      originalAccounts &&
+      typeof originalAccounts === 'object' &&
+      !Array.isArray(originalAccounts)
         ? ({
             ...response.message,
             blockchainData: {
@@ -1710,7 +1711,7 @@ export class DAppClient extends Client {
               accounts: Object.fromEntries(
                 keptEntries
                   .filter((e) => e.chainKey !== undefined)
-                  .map((e) => [e.chainKey as string, originalData.accounts![e.chainKey as string]])
+                  .map((e) => [e.chainKey as string, originalAccounts[e.chainKey as string]])
               )
             }
           } as PermissionResponseV3)
@@ -3562,12 +3563,12 @@ export class DAppClient extends Client {
     const perNetwork =
       blockchain.identifier === 'tezos' &&
       isMultiNetworkVersion(peerVersion) &&
-      !!fanout &&
+      Boolean(fanout) &&
       typeof fanout === 'object' &&
       !Array.isArray(fanout)
 
     const calls: { chainKey?: string; response: PermissionResponseV3 }[] = perNetwork
-      ? Object.entries(fanout as Record<string, unknown>).map(([chainKey, raw]) => ({
+      ? Object.entries(fanout ?? {}).map(([chainKey, raw]) => ({
           chainKey,
           response: {
             ...permissionResponse,
