@@ -90,10 +90,7 @@ import {
   Logger,
   ClientEvents,
   StorageValidator,
-  SDK_VERSION,
-  IndexedDBStorage,
   MultiTabChannel,
-  BACKEND_URL,
   getError,
   usesWrappedMessages,
   buildErrorContext,
@@ -145,8 +142,7 @@ import {
   isBrowser,
   isDesktop,
   isMobileOS,
-  isIOS,
-  currentOS
+  isIOS
 } from '@tezos-x/octez.connect-ui'
 import { WalletConnectTransport } from '@tezos-x/octez.connect-transport-walletconnect'
 import { messageEvents } from '../beacon-message-events'
@@ -188,13 +184,6 @@ export class DAppClient extends Client {
    * Automatically switch between apps on Mobile Devices (Enabled by Default)
    */
   private readonly enableAppSwitching: boolean
-
-  /**
-   * Enable metrics tracking (Disabled by Default)
-   */
-  private enableMetrics?: boolean
-
-  private userId?: string
 
   public network: Network
 
@@ -270,8 +259,6 @@ export class DAppClient extends Client {
 
   private readonly storageValidator: StorageValidator
 
-  private readonly beaconIDB = new IndexedDBStorage('beacon', ['bug_report', 'metrics'])
-
   private debounceSetActiveAccount: boolean = false
 
   private readonly multiTabChannel = new MultiTabChannel(
@@ -316,8 +303,6 @@ export class DAppClient extends Client {
     this.enableAppSwitching =
       config.enableAppSwitching === undefined ? true : Boolean(config.enableAppSwitching)
 
-    this.enableMetrics = config.enableMetrics ? true : false
-
     this.requiredMinimumVersion = resolveRequiredMinimumVersion(config.requiredMinimumVersion)
 
     // Tezos is the default chain: the wrapped-only pipeline routes every
@@ -342,11 +327,6 @@ export class DAppClient extends Client {
             const account = await this.getAccount(accountIdentifier)
             this.setActiveAccount(account)
           }
-
-          return
-        }
-        if (event.key === this.storage.getPrefixedKey(StorageKey.ENABLE_METRICS)) {
-          this.enableMetrics = Boolean(await this.storage.get(StorageKey.ENABLE_METRICS))
 
           return
         }
@@ -631,28 +611,6 @@ export class DAppClient extends Client {
         }
       })
       .catch((err) => logger.error(err.message))
-
-    this.sendMetrics(
-      `enable-metrics?${  this.addQueryParam('version', SDK_VERSION)}`,
-      undefined,
-      (res) => {
-        if (!res.ok) {
-          res.status === 426
-            ? console.error('Metrics are no longer supported for this version, please upgrade.')
-            : console.warn(
-                'Network error encountered. Metrics sharing have been automatically disabled.'
-              )
-        }
-        this.enableMetrics = res.ok
-        this.storage.set(StorageKey.ENABLE_METRICS, res.ok)
-      },
-      () => {
-        this.enableMetrics = false
-        this.storage.set(StorageKey.ENABLE_METRICS, false)
-      }
-    )
-
-    this.initUserID().catch((err) => logger.error(err.message))
   }
 
   private async checkIfBCLeaderExists() {
@@ -727,37 +685,6 @@ export class DAppClient extends Client {
     isV3
       ? this.makeRequestV3(message.data, message.id)
       : this.makeRequest(message.data, false, message.id)
-  }
-
-  private async createStateSnapshot() {
-    if (!localStorage || !this.enableMetrics) {
-      return
-    }
-    const keys = Object.values(StorageKey).filter(
-      (key) => !key.includes('wc@2') && !key.includes('secret') && !key.includes('account')
-    ) as unknown as StorageKey[]
-
-    try {
-      for (const key of keys) {
-        await this.beaconIDB.set(key, this.storage.getPrefixedKey(key))
-      }
-    } catch (err: any) {
-      logger.error('createStateSnapshot', err.message)
-    }
-  }
-
-  private async initUserID() {
-    const id = await this.storage.get(StorageKey.USER_ID)
-
-    if (id) {
-      this.userId = id
-
-      return
-    }
-
-    this.userId = await generateGUID()
-
-    this.storage.set(StorageKey.USER_ID, this.userId)
   }
 
   /**
@@ -936,7 +863,6 @@ export class DAppClient extends Client {
    * If you wish to disconnect your dApp, use `disconnect` instead.
    */
   async destroy(): Promise<void> {
-    await this.createStateSnapshot()
     await this.dropTransports()
     await super.destroy()
   }
@@ -1000,6 +926,7 @@ export class DAppClient extends Client {
           } else if (origin === Origin.P2P) {
             resolve(await super.init(this.p2pTransport))
           } else if (origin === Origin.WALLETCONNECT && this.walletConnectTransport) {
+            this.bindWalletConnectSession(activeAccount)
             resolve(await super.init(this.walletConnectTransport))
           } else {
             // The persisted active account was paired over WalletConnect but WC
@@ -1086,10 +1013,6 @@ export class DAppClient extends Client {
             logger.log('init', 'ABORTED')
             // Popup closed: replies to the QR code / request it showed no longer count.
             stopListening()
-            this.sendMetrics(
-              'performance-metrics/save',
-              await this.buildPayload('connect', 'abort')
-            )
             await Promise.all([
               walletConnectTransport?.disconnect(),
               // Disconnects postMessage and P2P -- `postMessageTransport` above
@@ -1288,6 +1211,7 @@ export class DAppClient extends Client {
       } else if (origin === Origin.P2P) {
         await this.setTransport(this.p2pTransport)
       } else if (origin === Origin.WALLETCONNECT && this.walletConnectTransport) {
+        this.bindWalletConnectSession(account)
         await this.setTransport(this.walletConnectTransport)
         this.walletConnectTransport.forceUpdate('INIT')
       } else if (origin === Origin.WALLETCONNECT) {
@@ -1383,72 +1307,6 @@ export class DAppClient extends Client {
     }
 
     window.location = link
-  }
-
-  private addQueryParam(paramName: string, paramValue: string): string {
-    return `${paramName  }=${  paramValue}`
-  }
-
-  private async buildPayload(
-    action: 'connect' | 'message' | 'disconnect',
-    status: 'start' | 'abort' | 'success' | 'error'
-  ): Promise<RequestInit> {
-    const wallet = await this.storage.get(StorageKey.LAST_SELECTED_WALLET)
-    const transport = this._activeAccount.isResolved()
-      ? ((await this.getActiveAccount())?.origin.type ?? 'UNKNOWN')
-      : 'UNKNOWN'
-
-    return {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        userId: this.userId,
-        os: currentOS(),
-        walletName: wallet?.name ?? 'init',
-        walletType: wallet?.type ?? 'init',
-        sdkVersion: SDK_VERSION,
-        transport,
-        time: new Date(),
-        action,
-        status
-      })
-    }
-  }
-
-  private async updateMetricsStorage(payload: string) {
-    const queue = await this.beaconIDB.getAllKeys('metrics')
-
-    if (queue.length >= 1000) {
-      const key = queue.shift()!
-      this.beaconIDB.delete(key.toString(), 'metrics')
-    }
-
-    this.beaconIDB.set(String(Date.now()), payload, 'metrics')
-  }
-
-  private sendMetrics(
-    uri: string,
-    options?: RequestInit,
-    thenHandler?: (res: Response) => void,
-    catchHandler?: (err: Error) => void
-  ) {
-    if (!this.enableMetrics && uri === 'performance-metrics/save') {
-      options && this.updateMetricsStorage(options.body as string)
-    }
-    if (!this.enableMetrics) {
-      return
-    }
-
-    fetch(`${BACKEND_URL}/${uri}`, options)
-      .then((res) => thenHandler && thenHandler(res))
-      .catch((err: Error) => {
-        console.warn('Network error encountered. Metrics sharing have been automatically disabled.')
-        logger.error(err.message)
-        this.enableMetrics = false // in the event of a network error, stop sending metrics
-        catchHandler && catchHandler(err)
-      })
   }
 
   private async checkMakeRequest() {
@@ -1651,8 +1509,6 @@ export class DAppClient extends Client {
 
     logger.log('REQUESTION PERMIMISSION V3', 'xxx', request)
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('connect', 'start'))
-
     const logId = `makeRequestV3 ${Date.now()}`
     logger.time(true, logId)
 
@@ -1665,8 +1521,6 @@ export class DAppClient extends Client {
       logId
     )
     logger.time(false, logId)
-
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('connect', 'start'))
 
     logger.log('RESPONSE V3', response, connectionInfo)
 
@@ -1755,8 +1609,6 @@ export class DAppClient extends Client {
       accountId: activeAccount.accountIdentifier
     }
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
-
     const logId = `makeRequestV3 ${Date.now()}`
     logger.time(true, logId)
     const res = (await this.checkMakeRequest())
@@ -1772,7 +1624,6 @@ export class DAppClient extends Client {
       logId
     )
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     await blockchain.handleResponse({
       request,
@@ -1864,8 +1715,6 @@ export class DAppClient extends Client {
 
     this.analytics.track('event', 'DAppClient', 'Permission requested')
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('connect', 'start'))
-
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
 
@@ -1876,7 +1725,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('connect', 'success'))
 
     logger.log('requestPermissions', '######## MESSAGE #######')
     logger.log('requestPermissions', message)
@@ -2003,7 +1851,6 @@ export class DAppClient extends Client {
       payload: input.payload
     }
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
     const res = (await this.checkMakeRequest())
@@ -2012,7 +1859,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     this.analytics.track(
       'event',
@@ -2148,7 +1994,6 @@ export class DAppClient extends Client {
       sourceAddress: input.sourceAddress || activeAccount.address
     }
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
     const res = (await this.checkMakeRequest())
@@ -2157,7 +2002,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     await this.notifySuccess(request, {
       account: activeAccount,
@@ -2259,7 +2103,6 @@ export class DAppClient extends Client {
 
     this.analytics.track('event', 'DAppClient', 'Operation requested')
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
 
@@ -2269,7 +2112,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     await this.notifySuccess(request, {
       account: activeAccount,
@@ -2311,7 +2153,6 @@ export class DAppClient extends Client {
 
     this.analytics.track('event', 'DAppClient', 'Broadcast requested')
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
     const res = (await this.checkMakeRequest())
@@ -2320,7 +2161,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     await this.notifySuccess(request, {
       network: this.network,
@@ -2452,14 +2292,10 @@ export class DAppClient extends Client {
     } catch (requestError) {
       const error = requestError as ErrorResponse | AbortedBeaconError
       if (error instanceof AbortedBeaconError) {
-        this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'abort'))
         logger.time(false, logId)
         throw error
       }
       const errorResponse = error
-      errorResponse.errorType === BeaconErrorType.ABORTED_ERROR
-        ? this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'abort'))
-        : this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'error'))
       logger.time(false, logId)
       throw await this.handleRequestError(request, errorResponse)
     }
@@ -3370,9 +3206,6 @@ export class DAppClient extends Client {
       throw new Error('Not connected.')
     }
 
-    await this.createStateSnapshot()
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('disconnect', 'start'))
-
     const peers = await transport.getPeers()
     if (peers.length > 0) {
       const shouldNotifyPeers = !(transport instanceof WalletConnectTransport)
@@ -3391,7 +3224,6 @@ export class DAppClient extends Client {
     this._initPromise = undefined
     this._initPromiseReject = undefined
     this.isInitPending = false
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('disconnect', 'success'))
   }
 
   /**
@@ -3566,6 +3398,19 @@ export class DAppClient extends Client {
   }
 
   /**
+   * Bind the transport's session restore to the WalletConnect session behind
+   * the account. The getter re-reads the stored account, since another tab may
+   * have replaced the session for the same address.
+   */
+  private bindWalletConnectSession(account: AccountInfo): void {
+    this.walletConnectTransport?.setPreferredSessionTopic(account.senderId, async () => {
+      const stored = await this.accountManager.getAccount(account.accountIdentifier)
+
+      return stored?.senderId
+    })
+  }
+
+  /**
    * Is this message from the wallet behind the active account? Over P2P the
    * senderId is already bound to the decrypting key (see handleResponse).
    */
@@ -3573,11 +3418,21 @@ export class DAppClient extends Client {
     senderId: string,
     connectionInfo: ConnectionContext
   ): Promise<boolean> {
-    if (connectionInfo.origin === Origin.WALLETCONNECT) {
-      return true
-    }
     await this.activeAccountLoaded
     const active = await this.getActiveAccount()
+
+    if (connectionInfo.origin === Origin.WALLETCONNECT) {
+      // The WalletConnect transport stamps messages with the session topic as
+      // senderId; its connection id is the dApp's own listening key.
+      if (!active || active.origin.type !== Origin.WALLETCONNECT) {
+        return false
+      }
+      // Another tab may have replaced the session for the same address: the
+      // stored account is current, the in-memory copy can be stale.
+      const stored = await this.accountManager.getAccount(active.accountIdentifier)
+
+      return (stored?.senderId ?? active.senderId) === senderId
+    }
 
     return Boolean(
       active &&
@@ -3611,7 +3466,14 @@ export class DAppClient extends Client {
       return false
     }
 
-    return true // WalletConnect: unchanged, see isActiveWallet
+    // WalletConnect: once a WalletConnect account is stored, only its session
+    // (senderId = session topic) counts as paired. With none stored there is
+    // nothing to confuse the sender with, so a disconnect still resets state.
+    const accounts = (await this.accountManager.getAccounts()).filter(
+      (account) => account.origin.type === Origin.WALLETCONNECT
+    )
+
+    return accounts.length === 0 || accounts.some((account) => account.senderId === senderId)
   }
 
   /**
@@ -3624,13 +3486,21 @@ export class DAppClient extends Client {
     connectionInfo: ConnectionContext,
     handleDisconnect: (end?: boolean) => Promise<void>
   ): Promise<void> {
+    await this.activeAccountLoaded
+    const active = await this.getActiveAccount()
+    if (connectionInfo.origin === Origin.WALLETCONNECT && !active) {
+      // No active account (e.g. after a logout, with older accounts still
+      // stored): a disconnect from a freshly paired session must still reset
+      // the dApp. This only affects the reset path, not change-account.
+      await handleDisconnect(true)
+
+      return
+    }
     if (!(await this.isPairedWallet(senderId, connectionInfo))) {
       logger.warn('handleResponse', 'ignoring disconnect from an unknown wallet')
 
       return
     }
-    await this.activeAccountLoaded
-    const active = await this.getActiveAccount()
     const endSession = !active || (await this.isActiveWallet(senderId, connectionInfo))
     await handleDisconnect(endSession)
   }
