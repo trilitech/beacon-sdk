@@ -216,6 +216,21 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
   private messageIds: string[] = []
 
   /**
+   * Ids of the pending requests that are permission requests, oldest first.
+   * Used to answer a failed session proposal with the id of the request that
+   * started it, without touching the ids of unrelated pending requests.
+   */
+  private permissionRequestIds: string[] = []
+
+  /**
+   * Topic of the session the dApp's active account is bound to (the account's
+   * `senderId`). Set by the dApp before it connects. When defined, only that
+   * session is restored; when undefined (nothing stored) the newest session is.
+   */
+  private preferredSessionTopic: string | undefined
+  private refreshPreferredSessionTopic: (() => Promise<string | undefined>) | undefined
+
+  /**
    * Extra networks the dApp asked to include in the next session proposal
    * (set via `setProposalNetworks`, consumed and cleared by `init` when the
    * proposal is built). The preferred `wcOptions.network` always stays in
@@ -293,11 +308,9 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
     await this.closeSignClient()
 
     const client = (await this.getSignClient())!
-    const lastIndex = client.session.keys.length - 1
+    const restoredSession = await this.findSessionToRestore(client)
 
-    if (lastIndex > -1) {
-      const restoredSession = client.session.get(client.session.keys[lastIndex])
-
+    if (restoredSession) {
       // Validate session is not stale
       if (await this.isSessionValid(restoredSession)) {
         this.session = restoredSession
@@ -336,7 +349,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
       // no need to invoke `closeSignClinet` as the other tab already closed the connection
       this.signClient = undefined
       this.clearState()
-      this.messageIds = []
+      this.resetPendingIds()
 
       return
     }
@@ -421,6 +434,131 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
     this.proposalNetworks = [...types]
   }
 
+  /**
+   * Resolve the id a reply must carry. With an explicit `requestId` the reply
+   * belongs to that request: its entry is removed from the pending list and
+   * returned, whatever order the wallet answers in. Without one (pairing
+   * flows that are not tied to a single request) the oldest pending id is used.
+   */
+  private takeMessageId(requestId?: string): string {
+    if (requestId === undefined) {
+      return this.messageIds.pop() ?? ''
+    }
+
+    this.releaseMessageId(requestId)
+
+    return requestId
+  }
+
+  /**
+   * Remove a request id from the pending list. Returns true when the id was
+   * still pending, i.e. no reply has been sent for it yet.
+   */
+  private releaseMessageId(requestId: string): boolean {
+    const permissionIndex = this.permissionRequestIds.indexOf(requestId)
+    if (permissionIndex !== -1) {
+      this.permissionRequestIds.splice(permissionIndex, 1)
+    }
+
+    const index = this.messageIds.indexOf(requestId)
+    if (index === -1) {
+      return false
+    }
+    this.messageIds.splice(index, 1)
+
+    return true
+  }
+
+  private resetPendingIds() {
+    this.messageIds = []
+    this.permissionRequestIds = []
+  }
+
+  /**
+   * Answer a request that failed before it reached the wallet. Replies at most
+   * once per id: when the id is no longer pending, a reply was already sent.
+   */
+  private async rejectPendingRequest(requestId: string | undefined, error: unknown) {
+    if (requestId === undefined || !this.releaseMessageId(requestId)) {
+      return
+    }
+
+    const topic = this.session?.topic ?? this.preferredSessionTopic
+    if (topic === undefined) {
+      logger.warn('rejectPendingRequest', `Cannot reply to request ${requestId}: no session`)
+
+      return
+    }
+
+    const { errorType, errorData, errorCode } = mapWCErrorToBeaconError(
+      error instanceof Error ? error : new Error(String(error))
+    )
+
+    await this.notifyListenersWithError(
+      topic,
+      requestId,
+      errorType,
+      typeof errorData === 'object' ? { ...(errorData as object), errorCode } : { errorCode }
+    )
+  }
+
+  /**
+   * Choose the stored session to restore. With a preferred topic (the dApp's
+   * active account) only that session qualifies; an unrelated live session is
+   * never adopted. Without one, the newest session is used.
+   */
+  private async findSessionToRestore(client: Client): Promise<SessionTypes.Struct | undefined> {
+    // The stored account may point to a newer session than the topic we were
+    // given (another tab re-paired the same address): re-read it first.
+    if (this.refreshPreferredSessionTopic) {
+      try {
+        const current = await this.refreshPreferredSessionTopic()
+        if (current !== undefined) {
+          this.preferredSessionTopic = current
+        }
+      } catch (error) {
+        logger.warn('findSessionToRestore', 'could not re-read the stored session topic', error)
+      }
+    }
+
+    const keys = client.session.keys
+
+    if (this.preferredSessionTopic !== undefined) {
+      if (!keys.includes(this.preferredSessionTopic)) {
+        logger.warn(
+          'findSessionToRestore',
+          `Stored WalletConnect session ${this.preferredSessionTopic} not found; a new pairing is needed`
+        )
+
+        return undefined
+      }
+
+      return client.session.get(this.preferredSessionTopic)
+    }
+
+    return keys.length > 0 ? client.session.get(keys[keys.length - 1]) : undefined
+  }
+
+  /** Bind session restore to the session of the dApp's active account. */
+  public setPreferredSessionTopic(
+    topic: string | undefined,
+    refresh?: () => Promise<string | undefined>
+  ): void {
+    this.preferredSessionTopic = topic
+    this.refreshPreferredSessionTopic = refresh
+  }
+
+  /** Is a session event about the session this client holds or is restoring? */
+  private isEventForCurrentSession(topic: string): boolean {
+    if (this.session) {
+      return topic === this.session.topic
+    }
+
+    // Before the restore completes there is no active session: events for the
+    // session being restored must still be seen.
+    return this.preferredSessionTopic === undefined || topic === this.preferredSessionTopic
+  }
+
   async sendMessage(_message: string, _peer?: any): Promise<void> {
     const serializer = new Serializer()
     const candidate = (await serializer.deserialize(_message)) as
@@ -448,33 +586,54 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
     // wrapped requests, message id for flat ones).
     this.messageIds.unshift(candidate.id)
 
+    // A request that fails before it reaches the wallet is answered with an
+    // error carrying its own id (a no-op when a reply was already sent).
+    const onFailure = (label: string) => async (error: Error) => {
+      logger.error(`${label} failed: ${error?.message}`)
+      try {
+        await this.rejectPendingRequest(candidate.id, error)
+      } catch (replyError: unknown) {
+        logger.error(
+          `${label}: could not reply: ${replyError instanceof Error ? replyError.message : String(replyError)}`
+        )
+      }
+    }
+
     switch (inner.type) {
       case BeaconMessageType.PermissionRequest:
-        this.requestPermissions((inner as InboundPermissionRequest).blockchainData).catch(
-          (error: Error) => logger.error(`requestPermissions failed: ${error.message}`)
-        )
+        this.permissionRequestIds.push(candidate.id)
+        this.requestPermissions(
+          (inner as InboundPermissionRequest).blockchainData,
+          candidate.id
+        ).catch(onFailure('requestPermissions'))
         break
       case BeaconMessageType.BlockchainRequest: {
         const payload = (inner as InboundBlockchainRequest).blockchainData
         switch (payload?.type) {
           case 'operation_request':
-            this.sendOperations({
-              operationDetails: payload.operationDetails ?? [],
-              network: payload.network,
-              sourceAddress: payload.sourceAddress
-            }).catch((error: Error) => logger.error(`sendOperations failed: ${error.message}`))
+            this.sendOperations(
+              {
+                operationDetails: payload.operationDetails ?? [],
+                network: payload.network,
+                sourceAddress: payload.sourceAddress
+              },
+              candidate.id
+            ).catch(onFailure('sendOperations'))
             break
           case 'sign_payload_request':
-            this.signPayload({
-              signingType: payload.signingType ?? SigningType.RAW,
-              payload: payload.payload ?? '',
-              sourceAddress: payload.sourceAddress
-            }).catch((error: Error) => logger.error(`signPayload failed: ${error.message}`))
+            this.signPayload(
+              {
+                signingType: payload.signingType ?? SigningType.RAW,
+                payload: payload.payload ?? '',
+                sourceAddress: payload.sourceAddress
+              },
+              candidate.id
+            ).catch(onFailure('signPayload'))
             break
           default: {
             // broadcast / proof-of-event payloads have no WalletConnect RPC.
             // Reply with a wrapped Error instead of dropping silently.
-            this.messageIds.shift()
+            this.takeMessageId(candidate.id)
             const topic = this.session?.topic
             if (topic === undefined) {
               logger.warn(
@@ -496,7 +655,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
         break
       }
       default:
-        this.messageIds.shift()
+        this.takeMessageId(candidate.id)
         logger.debug('sendMessage', `No WalletConnect route for message type "${String(inner.type)}"`)
     }
   }
@@ -641,7 +800,8 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
   private async notifyListenersWithPermissionResponse(
     session: SessionTypes.Struct,
     scopes: PermissionScope[] = [PermissionScope.SIGN, PermissionScope.OPERATION_REQUEST],
-    sessionEventId?: string
+    sessionEventId?: string,
+    requestId?: string
   ) {
     const accounts = await this.resolveAccountsFanout(session)
 
@@ -675,17 +835,20 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
 
     await this.notifyListeners(
       this.getTopicFromSession(session),
-      sessionEventId ?? this.messageIds.pop() ?? '',
+      sessionEventId ?? this.takeMessageId(requestId),
       message
     )
   }
 
-  public async requestPermissions(request?: {
-    appMetadata?: AppMetadata
-    scopes?: PermissionScope[]
-    network?: Network
-    networks?: RequestPermissionNetwork[]
-  }) {
+  public async requestPermissions(
+    request?: {
+      appMetadata?: AppMetadata
+      scopes?: PermissionScope[]
+      network?: Network
+      networks?: RequestPermissionNetwork[]
+    },
+    requestId?: string
+  ) {
     logger.log('#### Requesting permissions')
 
     if (!this.getPermittedMethods().includes(PermissionScopeMethods.GET_ACCOUNTS)) {
@@ -694,15 +857,21 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
 
     if (this.activeAccountOrPbk) {
       try {
-        await this.openSession()
+        await this.openSession(requestId)
       } catch (error: any) {
         logger.error(error.message)
+        await this.rejectPendingRequest(requestId, error)
         return
       }
     }
 
     this.setDefaultAccountAndNetwork()
-    await this.notifyListenersWithPermissionResponse(this.getSession(), request?.scopes)
+    await this.notifyListenersWithPermissionResponse(
+      this.getSession(),
+      request?.scopes,
+      undefined,
+      requestId
+    )
   }
 
   /**
@@ -740,15 +909,19 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
    * @description Once the session is establish, send payload to be approved and signed by the wallet.
    * @error MissingRequiredScope is thrown if permission to sign payload was not granted
    */
-  public async signPayload(signPayloadRequest: {
-    signingType: SigningType
-    payload: string
-    sourceAddress?: string
-    network?: Network | string
-  }) {
+  public async signPayload(
+    signPayloadRequest: {
+      signingType: SigningType
+      payload: string
+      sourceAddress?: string
+      network?: Network | string
+    },
+    requestId?: string
+  ) {
     const signClient = await this.getSignClient()
 
     if (!signClient) {
+      await this.rejectPendingRequest(requestId, new Error('Failed to connect to the relayer.'))
       return
     }
 
@@ -781,7 +954,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
       .then(async (response) => {
         await this.notifyListeners(
           this.getTopicFromSession(session),
-          this.messageIds.pop() ?? '',
+          this.takeMessageId(requestId),
           {
             blockchainIdentifier: TEZOS_PLACEHOLDER,
             type: BeaconMessageType.BlockchainResponse,
@@ -801,7 +974,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
 
         await this.notifyListenersWithError(
           this.getTopicFromSession(session),
-          this.messageIds.pop() ?? '',
+          this.takeMessageId(requestId),
           errorType,
           typeof errorData === 'object' ? { ...(errorData as object), errorCode } : { errorCode }
         )
@@ -815,14 +988,18 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
    * @description Once the session is established, send Tezos operations to be approved, signed and inject by the wallet.
    * @error MissingRequiredScope is thrown if permission to send operation was not granted
    */
-  public async sendOperations(operationRequest: {
-    operationDetails: PartialTezosOperation[]
-    network?: Network | string
-    sourceAddress?: string
-  }) {
+  public async sendOperations(
+    operationRequest: {
+      operationDetails: PartialTezosOperation[]
+      network?: Network | string
+      sourceAddress?: string
+    },
+    requestId?: string
+  ) {
     const signClient = await this.getSignClient()
 
     if (!signClient) {
+      await this.rejectPendingRequest(requestId, new Error('Failed to connect to the relayer.'))
       return
     }
 
@@ -861,7 +1038,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
       .then(async (response) => {
         await this.notifyListeners(
           this.getTopicFromSession(session),
-          this.messageIds.pop() ?? '',
+          this.takeMessageId(requestId),
           {
             blockchainIdentifier: TEZOS_PLACEHOLDER,
             type: BeaconMessageType.BlockchainResponse,
@@ -882,7 +1059,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
 
         await this.notifyListenersWithError(
           this.getTopicFromSession(session),
-          this.messageIds.pop() ?? '',
+          this.takeMessageId(requestId),
           errorType,
           typeof errorData === 'object' ? { ...(errorData as object), errorCode } : { errorCode }
         )
@@ -923,7 +1100,8 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
   }
 
   public async init(
-    forceNewConnection: boolean = false
+    forceNewConnection: boolean = false,
+    permissionRequestId?: string
   ): Promise<{ uri: string; topic: string } | undefined> {
     logger.warn('init')
     this.disconnectionEvents.size && this.disconnectionEvents.clear()
@@ -938,11 +1116,9 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
       throw new Error('Failed to connect to the relayer.')
     }
 
-    const lastIndex = signClient.session.keys.length - 1
+    const restoredSession = await this.findSessionToRestore(signClient)
 
-    if (lastIndex > -1) {
-      const restoredSession = signClient.session.get(signClient.session.keys[lastIndex])
-
+    if (restoredSession) {
       // Validate session is not stale
       if (await this.isSessionValid(restoredSession)) {
         this.session = restoredSession
@@ -1121,12 +1297,22 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
 
           const { errorType, errorData, errorCode } = mapWCErrorToBeaconError(error)
 
-          await this.notifyListenersWithError(
-            _pairingTopic,
-            this.messageIds.pop() ?? '',
-            errorType,
-            typeof errorData === 'object' ? { ...(errorData as object), errorCode } : { errorCode }
-          )
+          // Answer the permission request that started this proposal; never an
+          // unrelated pending request.
+          const proposalRequestId =
+            permissionRequestId ?? this.permissionRequestIds[this.permissionRequestIds.length - 1]
+
+          if (proposalRequestId === undefined) {
+            logger.warn('init', 'No pending permission request to answer')
+          } else {
+            this.takeMessageId(proposalRequestId)
+            await this.notifyListenersWithError(
+              _pairingTopic,
+              proposalRequestId,
+              errorType,
+              typeof errorData === 'object' ? { ...(errorData as object), errorCode } : { errorCode }
+            )
+          }
         }
       })
       .then(async () => {
@@ -1143,10 +1329,9 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
   }
 
   public async close() {
-    this.storage.backup()
     await this.closePairings()
     this.unsubscribeFromEncryptedMessages()
-    this.messageIds = []
+    this.resetPendingIds()
   }
 
   private subscribeToSessionEvents(signClient: Client): void {
@@ -1177,6 +1362,13 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
     })
 
     signClient.on('session_update', (event) => {
+      // Only the session this client is bound to may change its account.
+      if (!this.session || event.topic !== this.session.topic) {
+        logger.warn('session_update', 'ignoring update for a session that is not active')
+
+        return
+      }
+
       const session = signClient.session.get(event.topic)
 
       if (!session) {
@@ -1190,11 +1382,21 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
     })
 
     signClient.on('session_delete', (event) => {
+      if (!this.isEventForCurrentSession(event.topic)) {
+        logger.debug('session_delete', 'ignoring event for a session that is not active')
+
+        return
+      }
       this.disconnectionEvents.add('session_delete')
       this.disconnect(signClient, { type: 'session', topic: event.topic })
     })
 
     signClient.on('session_expire', (event) => {
+      if (!this.isEventForCurrentSession(event.topic)) {
+        logger.debug('session_expire', 'ignoring event for a session that is not active')
+
+        return
+      }
       this.disconnectionEvents.add('session_expire')
       this.disconnect(signClient, { type: 'session', topic: event.topic })
     })
@@ -1427,7 +1629,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
     this.clearState()
   }
 
-  private async openSession(): Promise<SessionTypes.Struct> {
+  private async openSession(requestId?: string): Promise<SessionTypes.Struct> {
     const signClient = (await this.getSignClient())!
     const pairingTopic = signClient.core.pairing.getPairings()[0]?.topic
 
@@ -1513,7 +1715,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
 
           await this.notifyListenersWithError(
             pairingTopic,
-            this.messageIds.pop() ?? '',
+            this.takeMessageId(requestId),
             BeaconErrorType.ABORTED_ERROR
           )
         }
@@ -1671,11 +1873,12 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
 
     const session = this.getSession()
 
-    if (notify && this.messageIds.length) {
-      await this.notifyListeners(this.getTopicFromSession(session), this.messageIds.pop() ?? '', {
+    if (notify) {
+      // A Disconnect is not the reply to a request: it carries a fresh id and
+      // leaves the pending request ids alone.
+      await this.notifyListeners(this.getTopicFromSession(session), await generateGUID(), {
         type: BeaconMessageType.Disconnect
       })
-      this.messageIds = [] // reset
     }
 
     await this.signClient?.disconnect({
