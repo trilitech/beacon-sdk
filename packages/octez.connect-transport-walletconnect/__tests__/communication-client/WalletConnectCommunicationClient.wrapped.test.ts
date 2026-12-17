@@ -47,7 +47,9 @@ jest.mock('@walletconnect/utils', () => ({
 jest.mock('@tezos-x/octez.connect-utils', () => ({
   generateGUID: jest.fn().mockResolvedValue('guid'),
   getAddressFromPublicKey: jest.fn((publicKey: string) =>
-    Promise.resolve(`addr_of_${publicKey}`)
+    publicKey.startsWith('edpkUnreadable')
+      ? Promise.reject(new Error('invalid public key'))
+      : Promise.resolve(`addr_of_${publicKey}`)
   ),
   isPublicKeySC: jest.fn(
     (value: string) => typeof value === 'string' && value.startsWith('edpk')
@@ -103,7 +105,7 @@ describe('wrapped permission response synthesis', () => {
   it('emits a well-formed wrapper with a fanout keyed by genesis CAIP-2 ids', async () => {
     const session = makeSession([
       'tezos:mainnet:edpkSegmentKey',
-      'tezos:ghostnet:tz1ghostAddress'
+      'tezos:ghostnet:addr_of_edpkFetchedKey'
     ])
     ;(client as any).session = session
     ;(client as any).messageIds = ['wrapper-id-1']
@@ -111,7 +113,7 @@ describe('wrapped permission response synthesis', () => {
     const fetchAccounts = jest
       .spyOn(client as any, 'fetchAccounts')
       .mockResolvedValue([
-        { algo: 'ed25519', address: 'tz1ghostAddress', pubkey: 'edpkFetchedKey' }
+        { algo: 'ed25519', address: 'addr_of_edpkFetchedKey', pubkey: 'edpkFetchedKey' }
       ])
 
     const { parsed } = await captureNotifications(client)
@@ -140,7 +142,7 @@ describe('wrapped permission response synthesis', () => {
       publicKey: 'edpkSegmentKey'
     })
     expect(data.accounts[GHOSTNET_CAIP2]).toEqual({
-      address: 'tz1ghostAddress',
+      address: 'addr_of_edpkFetchedKey',
       publicKey: 'edpkFetchedKey'
     })
 
@@ -165,10 +167,10 @@ describe('wrapped permission response synthesis', () => {
   })
 
   it('uses the sessionProperties pubkey fast path when it matches the account', async () => {
-    const session = makeSession(['tezos:mainnet:tz1sessionAddress'], {
+    const session = makeSession(['tezos:mainnet:addr_of_edpkSessionKey'], {
       pubkey: 'edpkSessionKey',
       algo: 'ed25519',
-      address: 'tz1sessionAddress'
+      address: 'addr_of_edpkSessionKey'
     })
     ;(client as any).session = session
     ;(client as any).messageIds = ['wrapper-id-2']
@@ -181,7 +183,7 @@ describe('wrapped permission response synthesis', () => {
     expect(fetchAccounts).not.toHaveBeenCalled()
     const data = parsed()[0].message.blockchainData
     expect(data.accounts[MAINNET_CAIP2]).toEqual({
-      address: 'tz1sessionAddress',
+      address: 'addr_of_edpkSessionKey',
       publicKey: 'edpkSessionKey'
     })
   })
@@ -208,7 +210,7 @@ describe('wrapped permission response synthesis', () => {
   it('drops chains that fail to resolve and throws only when none resolve', async () => {
     const session = makeSession([
       'tezos:mainnet:tz1mainAddress',
-      'tezos:ghostnet:tz1ghostAddress'
+      'tezos:ghostnet:addr_of_edpkFetchedKey'
     ])
     ;(client as any).session = session
     ;(client as any).messageIds = ['wrapper-id-4']
@@ -219,7 +221,7 @@ describe('wrapped permission response synthesis', () => {
         if (chainId === 'tezos:mainnet') {
           throw new Error('wallet refused')
         }
-        return [{ algo: 'ed25519', address: 'tz1ghostAddress', pubkey: 'edpkFetchedKey' }]
+        return [{ algo: 'ed25519', address: 'addr_of_edpkFetchedKey', pubkey: 'edpkFetchedKey' }]
       })
 
     const { parsed } = await captureNotifications(client)
@@ -279,7 +281,7 @@ describe('sendMessage unwrapping and routing', () => {
 
     await client.sendMessage(JSON.stringify(wrapper))
 
-    expect(requestPermissions).toHaveBeenCalledWith(wrapper.message.blockchainData)
+    expect(requestPermissions).toHaveBeenCalledWith(wrapper.message.blockchainData, 'wrapper-perm-1')
     // The WRAPPER id is what gets queued for the response envelope.
     expect((client as any).messageIds).toEqual(['wrapper-perm-1'])
   })
@@ -300,7 +302,8 @@ describe('sendMessage unwrapping and routing', () => {
     await client.sendMessage(JSON.stringify(flat))
 
     expect(requestPermissions).toHaveBeenCalledWith(
-      expect.objectContaining({ network: { type: NetworkType.MAINNET }, scopes: ['sign'] })
+      expect.objectContaining({ network: { type: NetworkType.MAINNET }, scopes: ['sign'] }),
+      'flat-1'
     )
     expect((client as any).messageIds).toEqual(['flat-1'])
   })
@@ -329,11 +332,14 @@ describe('sendMessage unwrapping and routing', () => {
       })
     )
 
-    expect(sendOperations).toHaveBeenCalledWith({
-      operationDetails: [{ kind: 'transaction' }],
-      network: MAINNET_CAIP2,
-      sourceAddress: 'tz1source'
-    })
+    expect(sendOperations).toHaveBeenCalledWith(
+      {
+        operationDetails: [{ kind: 'transaction' }],
+        network: MAINNET_CAIP2,
+        sourceAddress: 'tz1source'
+      },
+      'wrapper-op-1'
+    )
 
     await client.sendMessage(
       JSON.stringify({
@@ -355,11 +361,14 @@ describe('sendMessage unwrapping and routing', () => {
       })
     )
 
-    expect(signPayload).toHaveBeenCalledWith({
-      signingType: SigningType.MICHELINE,
-      payload: '0501',
-      sourceAddress: 'tz1source'
-    })
+    expect(signPayload).toHaveBeenCalledWith(
+      {
+        signingType: SigningType.MICHELINE,
+        payload: '0501',
+        sourceAddress: 'tz1source'
+      },
+      'wrapper-sign-1'
+    )
   })
 
   it('replies with a wrapped Error for tezos payloads without a WC RPC', async () => {
@@ -479,5 +488,102 @@ describe('permitted networks derived from the session', () => {
     const client = new WalletConnectCommunicationClient(wcOptions, isLeader)
 
     expect((client as any).getPermittedNetwork()).toEqual(['mainnet'])
+  })
+})
+
+describe('session-account binding (WC account substitution report)', () => {
+  let client: WalletConnectCommunicationClient
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    client = new WalletConnectCommunicationClient(wcOptions, isLeader)
+  })
+
+  it('does not substitute an account outside the session namespace', async () => {
+    const session = makeSession(['tezos:mainnet:addr_of_edpkA'])
+    ;(client as any).session = session
+    ;(client as any).messageIds = ['wrapper-subst']
+    jest
+      .spyOn(client as any, 'fetchAccounts')
+      .mockResolvedValue([{ algo: 'ed25519', address: 'addr_of_edpkB', pubkey: 'edpkB' }])
+
+    const { parsed } = await captureNotifications(client)
+    await expect(
+      (client as any).notifyListenersWithPermissionResponse(session)
+    ).rejects.toThrow('No account shared by wallet')
+    expect(parsed()).toEqual([])
+  })
+
+  it('keeps the namespace account when the wallet lists it among others', async () => {
+    const session = makeSession(['tezos:mainnet:addr_of_edpkA'])
+    ;(client as any).session = session
+    ;(client as any).messageIds = ['wrapper-multi']
+    jest.spyOn(client as any, 'fetchAccounts').mockResolvedValue([
+      { algo: 'ed25519', address: 'addr_of_edpkB', pubkey: 'edpkB' },
+      { algo: 'ed25519', address: 'addr_of_edpkA', pubkey: 'edpkA' }
+    ])
+
+    const { parsed } = await captureNotifications(client)
+    await (client as any).notifyListenersWithPermissionResponse(session)
+    expect(parsed()[0].message.blockchainData.accounts[MAINNET_CAIP2]).toEqual({
+      address: 'addr_of_edpkA',
+      publicKey: 'edpkA'
+    })
+  })
+
+  it('drops a chain whose key does not hash to the session account, or cannot be read', async () => {
+    // (b) sessionProperties and (c) tezos_getAccounts both pair the right
+    // address with someone else's key.
+    const session = makeSession(['tezos:mainnet:addr_of_edpkA', 'tezos:ghostnet:addr_of_edpkB'], {
+      pubkey: 'edpkOther',
+      algo: 'ed25519',
+      address: 'addr_of_edpkA'
+    })
+    ;(client as any).session = session
+    ;(client as any).messageIds = ['wrapper-key']
+    const fetchAccounts = jest
+      .spyOn(client as any, 'fetchAccounts')
+      .mockResolvedValue([{ algo: 'ed25519', address: 'addr_of_edpkB', pubkey: 'edpkOther' }])
+
+    const { parsed } = await captureNotifications(client)
+    await expect(
+      (client as any).notifyListenersWithPermissionResponse(session)
+    ).rejects.toThrow('No account shared by wallet')
+
+    // A key that cannot be read is refused, not waved through.
+    fetchAccounts.mockResolvedValue([
+      { algo: 'ed25519', address: 'addr_of_edpkB', pubkey: 'edpkUnreadable' }
+    ])
+    await expect(
+      (client as any).notifyListenersWithPermissionResponse(
+        makeSession(['tezos:ghostnet:addr_of_edpkB'])
+      )
+    ).rejects.toThrow('No account shared by wallet')
+    expect(parsed()).toEqual([])
+  })
+})
+
+describe('account change (session_update)', () => {
+  it('ignores a new account whose key does not hash to it', async () => {
+    const client = new WalletConnectCommunicationClient(wcOptions, isLeader)
+    const session = makeSession(['tezos:mainnet:addr_of_edpkA'])
+    ;(client as any).session = session
+    const { parsed } = await captureNotifications(client)
+
+    // The second namespace entry is a key, but for another account.
+    await (client as any).updateActiveAccount(
+      ['tezos:mainnet:addr_of_edpkA', 'tezos:mainnet:edpkOther'],
+      session
+    )
+    expect(parsed()).toEqual([])
+
+    await (client as any).updateActiveAccount(
+      ['tezos:mainnet:addr_of_edpkA', 'tezos:mainnet:edpkA'],
+      session
+    )
+    expect(parsed()[0].message.blockchainData).toMatchObject({
+      address: 'addr_of_edpkA',
+      publicKey: 'edpkA'
+    })
   })
 })
