@@ -354,12 +354,64 @@ describe('WalletClient', () => {
       jest.useFakeTimers()
       send.mockReturnValue(new Promise(() => {}))
 
-      client.removePeer(peerA, true).catch(() => {})
+      let settled = false
+      const result = client.removePeer(peerA, true).finally(() => {
+        settled = true
+      })
       await jest.advanceTimersByTimeAsync(4999)
       expect(events).toEqual([])
 
       await jest.advanceTimersByTimeAsync(1)
       expect(events).toEqual(['removed pk-A', 'permissions removed account-sender-A'])
+      expect(settled).toBe(true)
+      await expect(result).resolves.toBeUndefined()
+    })
+
+    it('removeAllPeers settles when a send never finishes', async () => {
+      jest.useFakeTimers()
+      const tell = send.getMockImplementation()!
+      send.mockImplementation(async (peer: any) =>
+        peer === peerA ? tell(peer) : new Promise(() => {})
+      )
+
+      let settled = false
+      const result = client.removeAllPeers(true).finally(() => {
+        settled = true
+      })
+      await jest.advanceTimersByTimeAsync(5000)
+
+      expect(events).toEqual([
+        'told pk-A',
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+      expect(settled).toBe(true)
+      await expect(result).resolves.toBeUndefined()
+    })
+
+    it('removeAllPeers reports a failure from before the timeout while another send hangs', async () => {
+      jest.useFakeTimers()
+      send.mockImplementation(async (peer: any) => {
+        if (peer === peerA) {
+          throw new Error('relay down')
+        }
+
+        return new Promise(() => {})
+      })
+
+      let settled = false
+      const result = client.removeAllPeers(true).finally(() => {
+        settled = true
+      })
+      result.catch(() => {})
+      await jest.advanceTimersByTimeAsync(5000)
+
+      expect(events).toEqual([
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+      expect(settled).toBe(true)
+      await expect(result).rejects.toThrow('relay down')
     })
 
     it('removeAllPeers tells every dApp first, then removes them', async () => {

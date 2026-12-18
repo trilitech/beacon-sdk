@@ -528,10 +528,11 @@ export class WalletClient extends Client {
   /**
    * Removes a dApp and its permissions.
    *
-   * With `sendDisconnectToPeer`, the dApp is told first and removed afterwards. It is removed even
-   * if the send fails or takes longer than 5 seconds. The returned promise still waits for the send
-   * and rejects if it fails, after the removal. Resolving does not prove that the dApp got the
-   * message: the P2P transport only logs a message that the relay refuses.
+   * With `sendDisconnectToPeer`, the dApp is told first and removed afterwards. It stays paired
+   * while the send runs, for up to 5 seconds, and is removed even if the send fails or is still
+   * pending then. The returned promise rejects, after the removal, if the send failed within those
+   * 5 seconds; a send still pending then is not waited for or reported. Resolving does not prove
+   * that the dApp got the message: the P2P transport only logs a message that the relay refuses.
    *
    * @param peer The dApp to remove
    * @param sendDisconnectToPeer Whether to tell the dApp that the session has ended
@@ -542,13 +543,15 @@ export class WalletClient extends Client {
   ): Promise<void> {
     const transport = await this.transport
     const disconnects = sendDisconnectToPeer ? [this.sendDisconnectToPeer(peer, transport)] : []
-    await this.waitForDisconnects(disconnects)
+    const failures = await this.waitForDisconnects(disconnects)
 
     const removePeerResult = transport.removePeer(peer)
 
     await this.removePermissionsForPeers([peer])
     await removePeerResult
-    await Promise.all(disconnects)
+    if (failures.length > 0) {
+      throw failures[0]
+    }
   }
 
   /**
@@ -562,7 +565,7 @@ export class WalletClient extends Client {
     const disconnects = sendDisconnectToPeers
       ? (await transport.getPeers()).map(async (peer) => this.sendDisconnectToPeer(peer, transport))
       : []
-    await this.waitForDisconnects(disconnects)
+    const failures = await this.waitForDisconnects(disconnects)
 
     // Read after the wait: a dApp paired in the meantime is removed too, so its permissions must go
     const peers: ExtendedP2PPairingResponse[] = await transport.getPeers()
@@ -570,26 +573,41 @@ export class WalletClient extends Client {
 
     await this.removePermissionsForPeers(peers)
     await removePeerResult
-    await Promise.all(disconnects)
+    if (failures.length > 0) {
+      throw failures[0]
+    }
   }
 
   /**
    * Waits until every disconnect message was sent or failed, but not longer than
    * `DISCONNECT_SEND_TIMEOUT_MS`: with the relay down a send can stay pending forever, and that
-   * must not keep the dApp from being removed. Never rejects.
+   * must not keep the dApp from being removed. Never rejects: returns the failures seen so far, in
+   * the order they happened.
    */
-  private async waitForDisconnects(disconnects: Promise<void>[]): Promise<void> {
+  private async waitForDisconnects(disconnects: Promise<void>[]): Promise<unknown[]> {
     if (disconnects.length === 0) {
-      return
+      return []
     }
+
+    const failures: unknown[] = []
+    const settled = Promise.all(
+      disconnects.map((disconnect) =>
+        disconnect.catch((error: unknown) => {
+          failures.push(error)
+        })
+      )
+    )
 
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, DISCONNECT_SEND_TIMEOUT_MS)
     })
 
-    await Promise.race([Promise.allSettled(disconnects), timeout])
+    await Promise.race([settled, timeout])
     clearTimeout(timer)
+
+    // A copy: a send that fails after the wait is not reported
+    return [...failures]
   }
 
   private async removePermissionsForPeers(
