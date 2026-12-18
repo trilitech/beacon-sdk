@@ -21,7 +21,7 @@ export class MultiTabChannel {
   // Auxiliary variable needed for handling pagehide.
   // Closing a tab causes the elector to be killed immediately
   private wasLeader: boolean = false
-  private initialized: boolean = false
+  private initRun: Promise<void> | undefined
 
   constructor(name: string, onBCMessageHandler: Function, onElectedLeaderHandler: Function) {
     this.onBCMessageHandler = onBCMessageHandler
@@ -30,14 +30,23 @@ export class MultiTabChannel {
     this.elector = createLeaderElection(this.channel)
   }
 
-  async init() {
-    if (this.initialized) {
-      return
+  // Each request calls `init`, so calls can overlap: they share one run, which queues once.
+  public init(): Promise<void> {
+    if (!this.initRun) {
+      this.initRun = this.runInit().catch((error) => {
+        this.initRun = undefined // the next request tries again
+        throw error
+      })
     }
 
+    return this.initRun
+  }
+
+  private async runInit() {
     const hasLeader = await this.elector.hasLeader()
 
-    if (hasLeader) {
+    // With Web Locks `hasLeader` also counts our own role, e.g. taken on page load by WalletConnect.
+    if (hasLeader && !this.isLeader()) {
       // Queue for the role instead of waiting for LEADER_DEAD: in Safari and Firefox a closing tab
       // is often gone before that message is sent. The browser frees the role in every case.
       this.getLeadership()
@@ -51,9 +60,8 @@ export class MultiTabChannel {
     // `pagehide`, not `beforeunload`: opening an app link (e.g. `tezos://`) in this tab fires
     // `beforeunload` in Chrome and Firefox although the page stays. The role is given up on
     // every `pagehide`, bfcache included: a frozen page can't relay, so another tab takes over.
+    // A page restored from bfcache does not queue again and gets no messages until it is reloaded.
     window?.addEventListener('pagehide', this.eventListeners[0])
-
-    this.initialized = true
   }
 
   private async onPageHideHandler() {

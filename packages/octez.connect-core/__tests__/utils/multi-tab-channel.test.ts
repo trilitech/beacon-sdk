@@ -63,6 +63,16 @@ describe('MultiTabChannel', () => {
     expect(second.isLeader()).toBe(true)
   })
 
+  it('runs init again after a failed init', async () => {
+    const tab = new MultiTabChannel('mtc-retry', jest.fn(), jest.fn())
+    jest.spyOn((tab as any).elector, 'hasLeader').mockRejectedValueOnce(new Error('locks failed'))
+
+    await expect(tab.init()).rejects.toThrow('locks failed')
+    await tab.init()
+
+    expect(tab.isLeader()).toBe(true)
+  })
+
   it('gives up the role on pagehide when it was taken before init', async () => {
     const tab = new MultiTabChannel('mtc-no-init', jest.fn(), jest.fn())
     await tab.getLeadership()
@@ -125,6 +135,32 @@ describe('MultiTabChannel', () => {
 
       expect(second.isLeader()).toBe(true)
       expect(onElected).toHaveBeenCalledTimes(1)
+    })
+
+    it('runs the handler once when init is called several times at once', async () => {
+      await leaderTab('mtc-concurrent')
+      const onElected = jest.fn()
+      const second = new MultiTabChannel('mtc-concurrent', jest.fn(), onElected)
+      // Each request calls `init` (DAppClient.checkMakeRequest), so calls can overlap.
+      await Promise.all([second.init(), second.init(), second.init()])
+
+      await tabGone()
+
+      expect(second.isLeader()).toBe(true)
+      expect(onElected).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not run the handler on init when the role was taken before', async () => {
+      const onElected = jest.fn()
+      const tab = new MultiTabChannel('mtc-early', jest.fn(), onElected)
+      // What the WalletConnect transport does on page load, before the first request.
+      await tab.getLeadership()
+
+      await tab.init()
+      await flush()
+
+      expect(tab.isLeader()).toBe(true)
+      expect(onElected).not.toHaveBeenCalled()
     })
 
     it('leaves the queue on pagehide, so the next tab takes over', async () => {
