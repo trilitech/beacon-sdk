@@ -389,7 +389,8 @@ async function sendReply(requestId: string, { response, peerPublicKey }: Reply):
   if (peerPublicKey) {
     await sendEncryptedResponse(response, peerPublicKey)
   } else {
-    await (await getOrCreateWalletClient()).respond(response)
+    // Opt in: a failed send must throw, so the saved reply is kept and sent again.
+    await (await getOrCreateWalletClient()).respond(response, { throwOnSendError: true })
   }
 
   pendingRequests.delete(requestId)

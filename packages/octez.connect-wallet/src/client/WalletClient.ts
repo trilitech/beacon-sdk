@@ -378,18 +378,32 @@ export class WalletClient extends Client {
   /**
    * This method sends a response for a specific request back to the DApp
    *
-   * It resolves once the response is sent, which can take a while if the channel to the dApp has to
-   * be opened again. If sending fails it throws and the request stays pending: call `respond` again
-   * with the same response. Do not sign or inject the operation again, it may already be on chain.
+   * By default the send is started but not awaited, and a failed send is only logged: the request
+   * is dropped either way, as in 5.0.6.
+   *
+   * With `throwOnSendError: true`, it resolves once the response is sent, which can take a while if
+   * the channel to the dApp has to be opened again. If sending fails it throws and the request stays
+   * pending: call `respond` again with the same response. Do not sign or inject the operation again,
+   * it may already be on chain: a failed send does not prove that the dApp did not receive it.
+   *
+   * Pending requests are kept in memory only. After a reload, or once the dApp is removed,
+   * `respond` throws `No matching request found!` for them.
    *
    * @param message The BeaconResponseMessage that will be sent back to the DApp
+   * @param options.throwOnSendError Reject when the response could not be sent, and keep the request
    */
-  public async respond(message: BeaconResponseInputMessage): Promise<void> {
+  public async respond(
+    message: BeaconResponseInputMessage,
+    options: { throwOnSendError?: boolean } = {}
+  ): Promise<void> {
     logger.log('RESPONSE', message)
+    if (this.respondingTo.has(message.id)) {
+      throw new Error('A response to this request is already being sent')
+    }
     const request = this.pendingRequests.find(
       (pendingRequest) => pendingRequest[0].id === message.id
     )
-    if (!request || this.respondingTo.has(message.id)) {
+    if (!request) {
       throw new Error('No matching request found!')
     }
 
@@ -413,6 +427,15 @@ export class WalletClient extends Client {
 
       if (!response) {
         throw new Error('No response was built, nothing sent')
+      }
+
+      if (!options.throwOnSendError) {
+        this.removePendingRequest(message.id)
+        this.respondToMessage(response, request[1]).catch((error) =>
+          logger.warn('respond', 'could not send the response', error)
+        )
+
+        return
       }
 
       await this.respondToMessage(response, request[1], { throwOnSendError: true })
@@ -551,6 +574,7 @@ export class WalletClient extends Client {
   ): Promise<void> {
     const removePeerResult = (await this.transport).removePeer(peer)
 
+    this.removePendingRequestsForPeers([peer])
     await this.removePermissionsForPeers([peer])
 
     if (sendDisconnectToPeer) {
@@ -564,6 +588,7 @@ export class WalletClient extends Client {
     const peers: ExtendedP2PPairingResponse[] = await (await this.transport).getPeers()
     const removePeerResult = (await this.transport).removeAllPeers()
 
+    this.removePendingRequestsForPeers(peers)
     await this.removePermissionsForPeers(peers)
 
     if (sendDisconnectToPeers) {
@@ -573,6 +598,14 @@ export class WalletClient extends Client {
     }
 
     return removePeerResult
+  }
+
+  /** A removed dApp's requests can no longer be answered. */
+  private removePendingRequestsForPeers(peers: ExtendedP2PPairingResponse[]): void {
+    const senderIds = peers.map((peer) => peer.senderId)
+    this.pendingRequests = this.pendingRequests.filter(
+      ([request]) => !senderIds.includes(request.senderId)
+    )
   }
 
   private async removePermissionsForPeers(
@@ -665,8 +698,8 @@ export class WalletClient extends Client {
   }
 
   /**
-   * Answers a request the wallet application never sees. Nobody can retry it, so if the send fails
-   * the request is dropped instead of kept.
+   * Answers a request the wallet application never sees. Nobody can retry it, so the request is
+   * dropped even if the response cannot be built; a failed send is only logged (`respond` default).
    */
   private async respondWithRefusal(message: BeaconResponseInputMessage): Promise<void> {
     try {

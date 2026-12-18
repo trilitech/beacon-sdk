@@ -35,6 +35,8 @@ const request = {
   operationDetails: [{ kind: 'transaction', amount: '1' }]
 }
 const result = { id: 'op1', type: BeaconMessageType.OperationResponse, transactionHash: 'opHash' }
+// The example opts in, so a failed send throws and the saved reply is kept.
+const opt = { throwOnSendError: true }
 
 describe('example wallet: the reply to an operation could not be sent', () => {
   const addListener = jest.fn()
@@ -116,7 +118,10 @@ describe('example wallet: the reply to an operation could not be sent', () => {
     expect(await approve()).toEqual({ success: true })
 
     expect(mockSignOperation).toHaveBeenCalledTimes(1)
-    expect(mockClient.respond.mock.calls).toEqual([[result], [result]])
+    expect(mockClient.respond.mock.calls).toEqual([
+      [result, opt],
+      [result, opt]
+    ])
     expect(session).toEqual({})
   })
 
@@ -153,7 +158,7 @@ describe('example wallet: the reply to an operation could not be sent', () => {
     expect(second.success).toBe(false)
     expect(rejected.success).toBe(false)
     expect(mockSignOperation).toHaveBeenCalledTimes(1)
-    expect(mockClient.respond.mock.calls).toEqual([[result]])
+    expect(mockClient.respond.mock.calls).toEqual([[result, opt]])
   })
 
   it('Reject is refused once the operation was injected', async () => {
@@ -163,7 +168,7 @@ describe('example wallet: the reply to an operation could not be sent', () => {
 
     expect((await reject()).success).toBe(false)
 
-    expect(mockClient.respond.mock.calls).toEqual([[result]])
+    expect(mockClient.respond.mock.calls).toEqual([[result, opt]])
   })
 
   it('a failed injection saves nothing: Reject still works', async () => {
@@ -174,7 +179,7 @@ describe('example wallet: the reply to an operation could not be sent', () => {
     expect(await reject()).toEqual({ success: true })
 
     expect(mockClient.respond.mock.calls).toEqual([
-      [{ id: 'op1', type: BeaconMessageType.Error, errorType: BeaconErrorType.ABORTED_ERROR }]
+      [{ id: 'op1', type: BeaconMessageType.Error, errorType: BeaconErrorType.ABORTED_ERROR }, opt]
     ])
   })
 
@@ -188,6 +193,6 @@ describe('example wallet: the reply to an operation could not be sent', () => {
 
     expect(await approve()).toEqual({ success: true })
     expect(mockSignOperation).toHaveBeenCalledTimes(1)
-    expect(mockClient.respond).toHaveBeenLastCalledWith(result)
+    expect(mockClient.respond).toHaveBeenLastCalledWith(result, opt)
   })
 })
