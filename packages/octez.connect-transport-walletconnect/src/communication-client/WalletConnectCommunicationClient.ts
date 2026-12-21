@@ -1329,7 +1329,6 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
   }
 
   public async close() {
-    this.storage.backup()
     await this.closePairings()
     this.unsubscribeFromEncryptedMessages()
     this.resetPendingIds()
@@ -1444,9 +1443,6 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
         const session = this.getSession()
         let publicKey: string | undefined
 
-        this.activeNetwork = chainId
-        this.activeAccountOrPbk = addressOrPbk
-
         if (!isPublicKeySC(addressOrPbk)) {
           const token = accounts[1] ? accounts[1].split(':', 3)[2] : ''
           if (isPublicKeySC(token)) {
@@ -1466,10 +1462,8 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
           throw new Error('Public key for the new account not provided')
         }
         // Same rule as the permission fanout: the key must hash to the account.
-        if (
-          !isPublicKeySC(addressOrPbk) &&
-          (await getAddressFromPublicKey(publicKey)) !== addressOrPbk
-        ) {
+        const address = await getAddressFromPublicKey(publicKey)
+        if (!isPublicKeySC(addressOrPbk) && address !== addressOrPbk) {
           throw new Error('Public key does not match the new account')
         }
 
@@ -1485,6 +1479,16 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
           return
         }
 
+        // The session may have been closed or replaced during the checks above.
+        if (this.session?.topic !== session.topic) {
+          return
+        }
+
+        // Switch only once the account is accepted, so a refused update leaves
+        // the transport on the same account as the dApp.
+        this.activeNetwork = chainId
+        this.activeAccountOrPbk = addressOrPbk
+
         await this.notifyListeners(this.getTopicFromSession(session), await generateGUID(), {
           blockchainIdentifier: TEZOS_PLACEHOLDER,
           type: BeaconMessageType.ChangeAccountRequest,
@@ -1496,9 +1500,7 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
             },
             scopes: [PermissionScope.SIGN, PermissionScope.OPERATION_REQUEST],
             publicKey,
-            address: isPublicKeySC(addressOrPbk)
-              ? await getAddressFromPublicKey(publicKey)
-              : addressOrPbk,
+            address,
             network: networkFromTezosCaip2(caip2ChainId),
             walletType: 'implicit'
           }
@@ -1506,7 +1508,9 @@ export class WalletConnectCommunicationClient extends CommunicationClient {
       } else {
         await this.notifyListenersWithPermissionResponse(session, undefined, 'session_update')
       }
-    } catch {}
+    } catch (error: unknown) {
+      logger.warn('updateActiveAccount', error instanceof Error ? error.message : String(error))
+    }
   }
 
   private async disconnect(signClient: Client, trigger: { type: 'session'; topic: string }) {
