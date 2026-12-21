@@ -188,8 +188,6 @@ describe('permission responses: public key matches address', () => {
       jest.spyOn(client as any, 'checkMakeRequest').mockResolvedValue(true)
       jest.spyOn(client as any, 'makeRequest').mockResolvedValue(undefined)
       jest.spyOn(client as any, 'getPeer').mockResolvedValue({ version: '4', protocolVersion: 4 })
-      jest.spyOn(client as any, 'sendMetrics').mockResolvedValue(undefined)
-      jest.spyOn(client as any, 'buildPayload').mockResolvedValue({})
       jest.spyOn(client as any, 'getWalletInfo').mockResolvedValue({})
       jest.spyOn(client as any, 'notifySuccess').mockResolvedValue(undefined)
       const active: any[] = []
@@ -293,8 +291,6 @@ describe('permission responses: public key matches address', () => {
       })
       jest.spyOn(client as any, 'makeRequestV3').mockResolvedValue(undefined)
       jest.spyOn(client as any, 'getPeer').mockResolvedValue({ version: '4', protocolVersion: 4 })
-      jest.spyOn(client as any, 'sendMetrics').mockResolvedValue(undefined)
-      jest.spyOn(client as any, 'buildPayload').mockResolvedValue({})
       jest.spyOn(client as any, 'setActiveAccount').mockResolvedValue(undefined)
       jest.spyOn(client as any, 'getWalletInfo').mockResolvedValue({})
       jest.spyOn(client as any, 'notifySuccess').mockResolvedValue(undefined)
