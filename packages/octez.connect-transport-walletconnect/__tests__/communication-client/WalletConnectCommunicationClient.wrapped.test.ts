@@ -26,7 +26,6 @@ jest.mock('@tezos-x/octez.connect-core', () => {
     WCStorage: jest.fn().mockImplementation(() => ({
       onMessageHandler: undefined,
       onErrorHandler: undefined,
-      backup: jest.fn(),
       resetState: jest.fn(),
       notify: jest.fn()
     })),
@@ -282,7 +281,7 @@ describe('sendMessage unwrapping and routing', () => {
 
     await client.sendMessage(JSON.stringify(wrapper))
 
-    expect(requestPermissions).toHaveBeenCalledWith(wrapper.message.blockchainData)
+    expect(requestPermissions).toHaveBeenCalledWith(wrapper.message.blockchainData, 'wrapper-perm-1')
     // The WRAPPER id is what gets queued for the response envelope.
     expect((client as any).messageIds).toEqual(['wrapper-perm-1'])
   })
@@ -303,7 +302,8 @@ describe('sendMessage unwrapping and routing', () => {
     await client.sendMessage(JSON.stringify(flat))
 
     expect(requestPermissions).toHaveBeenCalledWith(
-      expect.objectContaining({ network: { type: NetworkType.MAINNET }, scopes: ['sign'] })
+      expect.objectContaining({ network: { type: NetworkType.MAINNET }, scopes: ['sign'] }),
+      'flat-1'
     )
     expect((client as any).messageIds).toEqual(['flat-1'])
   })
@@ -332,11 +332,14 @@ describe('sendMessage unwrapping and routing', () => {
       })
     )
 
-    expect(sendOperations).toHaveBeenCalledWith({
-      operationDetails: [{ kind: 'transaction' }],
-      network: MAINNET_CAIP2,
-      sourceAddress: 'tz1source'
-    })
+    expect(sendOperations).toHaveBeenCalledWith(
+      {
+        operationDetails: [{ kind: 'transaction' }],
+        network: MAINNET_CAIP2,
+        sourceAddress: 'tz1source'
+      },
+      'wrapper-op-1'
+    )
 
     await client.sendMessage(
       JSON.stringify({
@@ -358,11 +361,14 @@ describe('sendMessage unwrapping and routing', () => {
       })
     )
 
-    expect(signPayload).toHaveBeenCalledWith({
-      signingType: SigningType.MICHELINE,
-      payload: '0501',
-      sourceAddress: 'tz1source'
-    })
+    expect(signPayload).toHaveBeenCalledWith(
+      {
+        signingType: SigningType.MICHELINE,
+        payload: '0501',
+        sourceAddress: 'tz1source'
+      },
+      'wrapper-sign-1'
+    )
   })
 
   it('replies with a wrapped Error for tezos payloads without a WC RPC', async () => {
@@ -579,5 +585,43 @@ describe('account change (session_update)', () => {
       address: 'addr_of_edpkA',
       publicKey: 'edpkA'
     })
+  })
+
+  it('keeps the current account and network when the update is refused', async () => {
+    const client = new WalletConnectCommunicationClient(wcOptions, isLeader)
+    const session = makeSession(['tezos:mainnet:addr_of_edpkA', 'tezos:ghostnet:addr_of_edpkB'])
+    ;(client as any).session = session
+    ;(client as any).activeAccountOrPbk = 'addr_of_edpkA'
+    ;(client as any).activeNetwork = 'mainnet'
+
+    await (client as any).updateActiveAccount(
+      ['tezos:ghostnet:addr_of_edpkB', 'tezos:ghostnet:edpkOther'],
+      session
+    )
+    expect(await client.getAccountOrPK()).toBe('addr_of_edpkA')
+    expect(client.getActiveNetwork()).toBe('mainnet')
+
+    await (client as any).updateActiveAccount(
+      ['tezos:ghostnet:addr_of_edpkB', 'tezos:ghostnet:edpkB'],
+      session
+    )
+    expect(await client.getAccountOrPK()).toBe('addr_of_edpkB')
+    expect(client.getActiveNetwork()).toBe('ghostnet')
+  })
+
+  it('does not set an account when the session closes during the key lookup', async () => {
+    const client = new WalletConnectCommunicationClient(wcOptions, isLeader)
+    const session = makeSession(['tezos:mainnet:addr_of_edpkA'])
+    ;(client as any).session = session
+    const { parsed } = await captureNotifications(client)
+    jest.spyOn(client as any, 'fetchAccounts').mockImplementation(async () => {
+      ;(client as any).clearState()
+      return [{ algo: 'ed25519', address: 'addr_of_edpkA', pubkey: 'edpkA' }]
+    })
+
+    await (client as any).updateActiveAccount(['tezos:mainnet:addr_of_edpkA'], session)
+
+    expect((client as any).activeAccountOrPbk).toBeUndefined()
+    expect(parsed()).toEqual([])
   })
 })

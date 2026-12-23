@@ -6,7 +6,6 @@ import {
   AppMetadataManager,
   getSenderId,
   Logger,
-  NOTIFICATION_ORACLE_URL,
   usesWrappedMessages,
   Transport
 } from '@tezos-x/octez.connect-core'
@@ -54,6 +53,25 @@ import { OutgoingResponseInterceptor } from '../interceptors/OutgoingResponseInt
 import { WalletClientOptions } from './WalletClientOptions'
 
 const logger = new Logger('WalletClient')
+
+/** How long removing a dApp waits for the disconnect message before it goes ahead anyway. */
+const DISCONNECT_SEND_TIMEOUT_MS = 5000
+
+/**
+ * The SDK used to default the notification oracle to a papers.tech server, which has been shut
+ * down. Wallets must now pass their own oracle URL; fail loudly instead of calling a dead host.
+ */
+const assertOracleUrl: (
+  oracleUrl: string | undefined,
+  method: 'getRegisterPushChallenge' | 'registerPush'
+) => asserts oracleUrl is string = (oracleUrl, method) => {
+  if (typeof oracleUrl !== 'string' || oracleUrl.trim() === '') {
+    throw new Error(
+      `WalletClient.${method}: an oracleUrl is required. The default papers.tech notification ` +
+        'oracle has been shut down, so pass the URL of your own notification oracle.'
+    )
+  }
+}
 
 /**
  * @publicapi
@@ -254,11 +272,18 @@ export class WalletClient extends Client {
     return this._connect()
   }
 
+  /**
+   * Fetch a push-notification registration challenge from a notification oracle.
+   *
+   * @param oracleUrl URL of your notification oracle. Required: there is no default since the
+   * papers.tech notification oracle was shut down. Omitting it throws.
+   */
   public async getRegisterPushChallenge(
     backendUrl: string,
     accountPublicKey: string,
-    oracleUrl: string = NOTIFICATION_ORACLE_URL
+    oracleUrl?: string
   ) {
+    assertOracleUrl(oracleUrl, 'getRegisterPushChallenge')
     // Check if account is already registered
     const challengeResponse = await fetch(`${oracleUrl}/challenge`)
     if (!challengeResponse.ok) {
@@ -285,6 +310,13 @@ export class WalletClient extends Client {
     }
   }
 
+  /**
+   * Register a device for push notifications with a notification oracle.
+   *
+   * @param oracleUrl URL of your notification oracle. Required: there is no default since the
+   * papers.tech notification oracle was shut down. Omitting it throws (unless a token for this
+   * account and backend is already stored, in which case it is returned without a network call).
+   */
   public async registerPush(
     challenge: { id: string; timestamp: string },
     signature: string,
@@ -292,7 +324,7 @@ export class WalletClient extends Client {
     accountPublicKey: string,
     protocolIdentifier: string,
     deviceId: string,
-    oracleUrl: string = NOTIFICATION_ORACLE_URL
+    oracleUrl?: string
   ): Promise<PushToken> {
     const tokens = await this.storage.get(StorageKey.PUSH_TOKENS)
     const token = tokens.find(
@@ -301,6 +333,8 @@ export class WalletClient extends Client {
     if (token) {
       return token
     }
+
+    assertOracleUrl(oracleUrl, 'registerPush')
 
     const registerResponse = await fetch(`${oracleUrl}/register`, {
       method: 'POST',
@@ -480,6 +514,12 @@ export class WalletClient extends Client {
     return this.permissionManager.getPermission(accountIdentifier)
   }
 
+  /**
+   * Removes a single permission. This does not tell the dApp and does not end the session.
+   *
+   * When the last permission of a dApp is removed, the session should end too: call
+   * `removePeer(peer, true)`, which tells the dApp and removes it with its permissions.
+   */
   public async removePermission(accountIdentifier: string, senderId: string): Promise<void> {
     return this.permissionManager.removePermission(accountIdentifier, senderId)
   }
@@ -568,36 +608,91 @@ export class WalletClient extends Client {
     return (await this.transport).addPeer(await this.getPeerInfo(peer), sendPairingResponse)
   }
 
+  /**
+   * Removes a dApp and its permissions.
+   *
+   * With `sendDisconnectToPeer`, the dApp is told first and removed afterwards. It stays paired
+   * while the send runs, for up to 5 seconds, and is removed even if the send fails or is still
+   * pending then. The returned promise rejects, after the removal, if the send failed within those
+   * 5 seconds; a send still pending then is not waited for or reported. Resolving does not prove
+   * that the dApp got the message: the P2P transport only logs a message that the relay refuses.
+   *
+   * @param peer The dApp to remove
+   * @param sendDisconnectToPeer Whether to tell the dApp that the session has ended
+   */
   public async removePeer(
     peer: ExtendedP2PPairingResponse,
     sendDisconnectToPeer: boolean = false
   ): Promise<void> {
-    const removePeerResult = (await this.transport).removePeer(peer)
+    const transport = await this.transport
+    const disconnects = sendDisconnectToPeer ? [this.sendDisconnectToPeer(peer, transport)] : []
+    const failures = await this.waitForDisconnects(disconnects)
+
+    const removePeerResult = transport.removePeer(peer)
 
     this.removePendingRequestsForPeers([peer])
     await this.removePermissionsForPeers([peer])
-
-    if (sendDisconnectToPeer) {
-      await this.sendDisconnectToPeer(peer)
+    await removePeerResult
+    if (failures.length > 0) {
+      throw failures[0]
     }
-
-    return removePeerResult
   }
 
+  /**
+   * Removes all dApps and their permissions. `sendDisconnectToPeers` works as in `removePeer`; a
+   * dApp that cannot be told does not stop the others from being told or removed.
+   *
+   * @param sendDisconnectToPeers Whether to tell the dApps that the session has ended
+   */
   public async removeAllPeers(sendDisconnectToPeers: boolean = false): Promise<void> {
-    const peers: ExtendedP2PPairingResponse[] = await (await this.transport).getPeers()
-    const removePeerResult = (await this.transport).removeAllPeers()
+    const transport = await this.transport
+    const disconnects = sendDisconnectToPeers
+      ? (await transport.getPeers()).map(async (peer) => this.sendDisconnectToPeer(peer, transport))
+      : []
+    const failures = await this.waitForDisconnects(disconnects)
+
+    // Read after the wait: a dApp paired in the meantime is removed too, so its permissions must go
+    const peers: ExtendedP2PPairingResponse[] = await transport.getPeers()
+    const removePeerResult = transport.removeAllPeers()
 
     this.removePendingRequestsForPeers(peers)
     await this.removePermissionsForPeers(peers)
+    await removePeerResult
+    if (failures.length > 0) {
+      throw failures[0]
+    }
+  }
 
-    if (sendDisconnectToPeers) {
-      const disconnectPromises = peers.map((peer) => this.sendDisconnectToPeer(peer))
-
-      await Promise.all(disconnectPromises)
+  /**
+   * Waits until every disconnect message was sent or failed, but not longer than
+   * `DISCONNECT_SEND_TIMEOUT_MS`: with the relay down a send can stay pending forever, and that
+   * must not keep the dApp from being removed. Never rejects: returns the failures seen so far, in
+   * the order they happened.
+   */
+  private async waitForDisconnects(disconnects: Promise<void>[]): Promise<unknown[]> {
+    if (disconnects.length === 0) {
+      return []
     }
 
-    return removePeerResult
+    const failures: unknown[] = []
+    const settled = Promise.all(
+      disconnects.map((disconnect) =>
+        disconnect.catch((error: unknown) => {
+          failures.push(error)
+        })
+      )
+    )
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, DISCONNECT_SEND_TIMEOUT_MS)
+    })
+
+    await Promise.race([settled, timeout])
+    clearTimeout(timer)
+
+    // A copy: a send that fails after the wait is not reported
+    return [...failures]
   }
 
   /** A removed dApp's requests can no longer be answered. */

@@ -1,6 +1,12 @@
 // __tests__/DAppClient.test.ts
 import { DAppClient } from '../../src/dapp-client/DAppClient'
-import { BeaconErrorType, BeaconMessageType, NetworkType, SigningType } from '@tezos-x/octez.connect-types'
+import {
+  BeaconErrorType,
+  BeaconMessageType,
+  NetworkType,
+  SigningType,
+  StorageKey
+} from '@tezos-x/octez.connect-types'
 import { ExposedPromise } from '@tezos-x/octez.connect-utils'
 import { LocalStorage, DEFAULT_WALLETCONNECT_PROJECT_ID } from '@tezos-x/octez.connect-core'
 import { BeaconEvent } from '../../src/events'
@@ -127,7 +133,6 @@ jest.mock('@tezos-x/octez.connect-core', () => {
       }
       postMessage(_msg: any) {}
     },
-    BACKEND_URL: '',
     getError: (_t: any, _d: any) => new Error('beacon error')
   }
 })
@@ -151,11 +156,6 @@ describe('DAppClient — basic unit tests', () => {
     client.subscribeToEvent(BeaconEvent.ACTIVE_ACCOUNT_SET, () => {})
   })
 
-  it('addQueryParam returns "key=value"', () => {
-    // addQueryParam is private — cast to any to reach it
-    const result = (client as any).addQueryParam('foo', 'bar')
-    expect(result).toBe('foo=bar')
-  })
 
   it('addOpenRequest stores given promise in openRequests map', () => {
     const p = new ExposedPromise<{ foo: string }, any>()
@@ -180,6 +180,83 @@ describe('DAppClient — basic unit tests', () => {
 
     client.removeBlockchain('chain-1')
     expect((client as any).blockchains.has('chain-1')).toBe(false)
+  })
+})
+
+// The papers.tech metrics backend has been shut down. `enableMetrics` is deprecated and must not
+// cause any network request or local metrics storage.
+describe('DAppClient — retired metrics', () => {
+  const originalFetch = (global as any).fetch
+
+  afterEach(() => {
+    ;(global as any).fetch = originalFetch
+  })
+
+  it.each([true, false, undefined])(
+    'sends no metrics and stores no user id when enableMetrics is %p',
+    async (enableMetrics) => {
+      const fetchSpy = jest.fn().mockResolvedValue({ ok: true, status: 200 })
+      ;(global as any).fetch = fetchSpy
+
+      const storage = new LocalStorage()
+      const setSpy = jest.spyOn(storage, 'set')
+
+      const metricsClient = new DAppClient({
+        name: 'MetricsApp',
+        storage,
+        preferredNetwork: NetworkType.MAINNET,
+        enableMetrics
+      })
+      // let constructor-time async work settle
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      // Other fetches (e.g. the wallet list CDN) are fine; nothing may go to the old backend.
+      const urls = fetchSpy.mock.calls.map(([url]) => String(url))
+      expect(urls.filter((url) => /papers\.tech|metrics|bug-report/.test(url))).toEqual([])
+      const writtenKeys = setSpy.mock.calls.map(([key]) => key)
+      expect(writtenKeys).not.toContain('beacon:user-id')
+      expect(writtenKeys).not.toContain('beacon:enable_metrics')
+      expect((metricsClient as any).sendMetrics).toBeUndefined()
+    }
+  )
+})
+
+// SDK versions before the papers.tech removal left a `beacon` IndexedDB database and some local
+// storage keys on users' devices. A new client must delete them (and nothing else).
+describe('DAppClient — removes retired reporting data', () => {
+  const retiredKeys = [StorageKey.USER_ID, StorageKey.ENABLE_METRICS, StorageKey.BEACON_LAST_ERROR]
+
+  afterEach(() => {
+    delete (global as any).indexedDB
+  })
+
+  it.each([
+    ['', () => undefined],
+    [
+      ' even when deleteDatabase throws',
+      () => {
+        throw new Error('SecurityError')
+      }
+    ]
+  ])('deletes the beacon database and keys%s', async (_label, deleteImpl) => {
+    const deleteDatabase = jest.fn(deleteImpl)
+    ;(global as any).indexedDB = { deleteDatabase }
+
+    const storage = new LocalStorage()
+    for (const key of retiredKeys) {
+      await storage.set(key, 'old' as any)
+    }
+    await storage.set(StorageKey.MATRIX_SELECTED_NODE, 'kept')
+
+    new DAppClient({ name: 'CleanupApp', storage, preferredNetwork: NetworkType.MAINNET })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    // Only the old `beacon` database; WalletConnect's database is left alone.
+    expect(deleteDatabase.mock.calls).toEqual([['beacon']])
+    for (const key of retiredKeys) {
+      expect(await storage.get(key)).toBeUndefined()
+    }
+    expect(await storage.get(StorageKey.MATRIX_SELECTED_NODE)).toBe('kept')
   })
 })
 
@@ -840,8 +917,6 @@ describe('DAppClient.requestSignPayload — payload/signing type consistency', (
     })
     sent = jest.fn()
     jest.spyOn(client, 'getActiveAccount').mockResolvedValue({ address: 'tz1src' } as any)
-    jest.spyOn(client as any, 'sendMetrics').mockResolvedValue(undefined)
-    jest.spyOn(client as any, 'buildPayload').mockResolvedValue({})
     jest.spyOn(client as any, 'checkMakeRequest').mockImplementation(async () => {
       throw SENTINEL
     })

@@ -165,6 +165,18 @@ describe('WalletClient', () => {
 
       expect(payloadToSign).toBe('05' + '01' + '00000008' + 'c3a9c3a9')
     })
+
+    it.each([undefined, '', '   '])(
+      'throws a clear error and makes no request when oracleUrl is %p',
+      async (missing) => {
+        await expect(
+          client.getRegisterPushChallenge(backendUrl, accountKey, missing as any)
+        ).rejects.toThrow(
+          'WalletClient.getRegisterPushChallenge: an oracleUrl is required. The default papers.tech notification oracle has been shut down, so pass the URL of your own notification oracle.'
+        )
+        expect(fetchMock).not.toHaveBeenCalled()
+      }
+    )
   })
 
   describe('registerPush()', () => {
@@ -193,6 +205,38 @@ describe('WalletClient', () => {
       )
 
       expect(storage.get).toHaveBeenCalledWith(StorageKey.PUSH_TOKENS)
+      expect(result).toBe(existing)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('throws a clear error and makes no request when no oracleUrl is passed', async () => {
+      storage.get.mockResolvedValue([])
+
+      await expect(
+        client.registerPush(challenge, signature, backendUrl, accountKey, protocol, deviceId)
+      ).rejects.toThrow(/WalletClient\.registerPush: an oracleUrl is required/)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(storage.set).not.toHaveBeenCalledWith(StorageKey.PUSH_TOKENS, expect.anything())
+    })
+
+    it('still returns a stored token without an oracleUrl (no network call needed)', async () => {
+      const existing = {
+        publicKey: accountKey,
+        backendUrl,
+        accessToken: 'a1',
+        managementToken: 'm1'
+      }
+      storage.get.mockResolvedValue([existing])
+
+      const result = await client.registerPush(
+        challenge,
+        signature,
+        backendUrl,
+        accountKey,
+        protocol,
+        deviceId
+      )
+
       expect(result).toBe(existing)
       expect(fetchMock).not.toHaveBeenCalled()
     })
@@ -269,6 +313,179 @@ describe('WalletClient', () => {
 
       await client.addPeer(fakePeer)
       expect(transportMock.addPeer).toHaveBeenCalledWith(extended, true)
+    })
+  })
+
+  describe('removePeer() / removeAllPeers()', () => {
+    const peerA = { id: 'p1', senderId: 'sender-A', publicKey: 'pk-A', version: '3' } as any
+    const peerB = { id: 'p2', senderId: 'sender-B', publicKey: 'pk-B', version: '3' } as any
+    const permissionOf = (peer: any) => ({
+      accountIdentifier: `account-${peer.senderId}`,
+      appMetadata: { senderId: peer.senderId }
+    })
+
+    // What happened, in order
+    let events: string[]
+    let send: jest.SpyInstance
+
+    beforeEach(() => {
+      events = []
+      const transport = {
+        getPeers: jest.fn().mockResolvedValue([peerA, peerB]),
+        removePeer: jest.fn(async (peer: any) => {
+          events.push(`removed ${peer.publicKey}`)
+        }),
+        removeAllPeers: jest.fn(async () => {
+          events.push('removed all')
+        })
+      }
+      jest.spyOn(client as any, 'transport', 'get').mockReturnValue(Promise.resolve(transport))
+
+      const permissionManager = (client as any).permissionManager
+      permissionManager.getPermissions.mockResolvedValue([permissionOf(peerA), permissionOf(peerB)])
+      permissionManager.removePermissions.mockImplementation(async (ids: string[]) => {
+        events.push(`permissions removed ${ids.join(',')}`)
+      })
+
+      // Takes a few turns, so a removal that does not wait for it is recorded first
+      send = jest.spyOn(client as any, 'sendDisconnectToPeer').mockImplementation(async (peer) => {
+        for (let i = 0; i < 20; i++) {
+          await Promise.resolve()
+        }
+        events.push(`told ${(peer as any).publicKey}`)
+      })
+    })
+
+    afterEach(() => {
+      jest.useRealTimers()
+    })
+
+    it('removePeer tells the dApp first, then removes it', async () => {
+      await client.removePeer(peerA, true)
+
+      expect(events).toEqual(['told pk-A', 'removed pk-A', 'permissions removed account-sender-A'])
+    })
+
+    it('neither method tells the dApp by default', async () => {
+      await client.removePeer(peerA)
+      await client.removeAllPeers()
+
+      expect(send).not.toHaveBeenCalled()
+      expect(events).toEqual([
+        'removed pk-A',
+        'permissions removed account-sender-A',
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+    })
+
+    it('removePeer still removes the dApp when the send fails, then reports the failure', async () => {
+      send.mockImplementation(async () => {
+        events.push('send failed')
+        throw new Error('relay down')
+      })
+
+      await expect(client.removePeer(peerA, true)).rejects.toThrow('relay down')
+
+      expect(events).toEqual([
+        'send failed',
+        'removed pk-A',
+        'permissions removed account-sender-A'
+      ])
+    })
+
+    it('removePeer still removes the dApp when the send never finishes', async () => {
+      jest.useFakeTimers()
+      send.mockReturnValue(new Promise(() => {}))
+
+      let settled = false
+      const result = client.removePeer(peerA, true).finally(() => {
+        settled = true
+      })
+      await jest.advanceTimersByTimeAsync(4999)
+      expect(events).toEqual([])
+
+      await jest.advanceTimersByTimeAsync(1)
+      expect(events).toEqual(['removed pk-A', 'permissions removed account-sender-A'])
+      expect(settled).toBe(true)
+      await expect(result).resolves.toBeUndefined()
+    })
+
+    it('removeAllPeers settles when a send never finishes', async () => {
+      jest.useFakeTimers()
+      const tell = send.getMockImplementation()!
+      send.mockImplementation(async (peer: any) =>
+        peer === peerA ? tell(peer) : new Promise(() => {})
+      )
+
+      let settled = false
+      const result = client.removeAllPeers(true).finally(() => {
+        settled = true
+      })
+      await jest.advanceTimersByTimeAsync(5000)
+
+      expect(events).toEqual([
+        'told pk-A',
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+      expect(settled).toBe(true)
+      await expect(result).resolves.toBeUndefined()
+    })
+
+    it('removeAllPeers reports a failure from before the timeout while another send hangs', async () => {
+      jest.useFakeTimers()
+      send.mockImplementation(async (peer: any) => {
+        if (peer === peerA) {
+          throw new Error('relay down')
+        }
+
+        return new Promise(() => {})
+      })
+
+      let settled = false
+      const result = client.removeAllPeers(true).finally(() => {
+        settled = true
+      })
+      result.catch(() => {})
+      await jest.advanceTimersByTimeAsync(5000)
+
+      expect(events).toEqual([
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+      expect(settled).toBe(true)
+      await expect(result).rejects.toThrow('relay down')
+    })
+
+    it('removeAllPeers tells every dApp first, then removes them', async () => {
+      await client.removeAllPeers(true)
+
+      expect(events).toEqual([
+        'told pk-A',
+        'told pk-B',
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
+    })
+
+    it('removeAllPeers: one failing dApp does not stop the others', async () => {
+      const tell = send.getMockImplementation()!
+      send.mockImplementation(async (peer: any) => {
+        if (peer === peerA) {
+          throw new Error('relay down')
+        }
+
+        return tell(peer)
+      })
+
+      await expect(client.removeAllPeers(true)).rejects.toThrow('relay down')
+
+      expect(events).toEqual([
+        'told pk-B',
+        'removed all',
+        'permissions removed account-sender-A,account-sender-B'
+      ])
     })
   })
 

@@ -3,10 +3,12 @@
  *
  * Tezos sends these as decimal strings. Only plain digits are accepted, as in the approval modal:
  * `Number()` would also read "1e9", "0x10" or " 5", so the wallet could sign an amount other than
- * the one the user saw. Anything else is refused, and the request with it.
+ * the one the user saw. A non-negative safe integer sent as a JSON number is read as the same
+ * value. Anything else is refused, and the request with it.
  */
 export function parseOperationNumber(field: string, value: unknown): number | undefined {
   if (value === undefined || value === null || value === '') return undefined
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
   if (typeof value !== 'string' || !/^\d+$/.test(value)) {
     throw new Error(`Invalid ${field}: expected a decimal string of digits`)
   }
