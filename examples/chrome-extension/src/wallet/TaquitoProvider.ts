@@ -159,6 +159,7 @@ export class TaquitoProvider implements WalletProviderWithSetup {
           kind: OpKind.ORIGINATION,
           source: op.source || this.address,
           balance: parseOperationNumber('balance', op.balance) ?? 0,
+          mutez: true,
           code: op.script?.code,
           init: op.script?.storage,
           fee: parseOperationNumber('fee', op.fee),

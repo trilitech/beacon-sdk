@@ -358,11 +358,42 @@ describe('example wallet: operation number fields', () => {
     }
   )
 
-  it('refuses a number that is not a string', () => {
-    expect(() => parseOperationNumber('amount', 1000 as unknown)).toThrow('Invalid amount')
+  it('reads a safe integer sent as a number', () => {
+    expect(parseOperationNumber('fee', 1000)).toBe(1000)
+  })
+
+  it.each([1.5, -1, 2 ** 53, NaN])('refuses the number %p', (value) => {
+    expect(() => parseOperationNumber('fee', value)).toThrow('Invalid fee')
   })
 
   it('refuses a value too large to be exact', () => {
     expect(() => parseOperationNumber('amount', '9007199254740993')).toThrow('too large')
+  })
+})
+
+describe('example wallet: toUIFormat checks operation number fields', () => {
+  const operationMessage = (operation: object) => ({
+    id: 'o1',
+    version: '2',
+    senderId: 's',
+    type: BeaconMessageType.OperationRequest,
+    network: { type: 'mainnet' },
+    operationDetails: [{ kind: 'transaction', destination: DESTINATION, amount: '0', ...operation }]
+  })
+
+  it('turns a fee sent as a number into the same digit string', () => {
+    const request = formatter.toUIFormat(operationMessage({ fee: 1000 }))
+    expect(request.operations[0].fee).toBe('1000')
+  })
+
+  it('leaves an empty field unset, so the modal does not show it', () => {
+    const request = formatter.toUIFormat(operationMessage({ fee: '' }))
+    expect(request.operations[0].fee).toBeUndefined()
+  })
+
+  it('checks every operation of a batch', () => {
+    const message = operationMessage({ fee: '1000' })
+    message.operationDetails.push({ kind: 'origination', balance: '1e9' } as any)
+    expect(() => formatter.toUIFormat(message)).toThrow('Invalid balance')
   })
 })

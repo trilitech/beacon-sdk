@@ -347,7 +347,9 @@ async function sendEncryptedResponse(response: unknown, peerPublicKey: string): 
   const sharedKey = createSenderSessionKey(keyPair, peerPublicKey)
 
   const serializer = new Serializer()
-  const serialized = await serializer.serialize(response)
+  // The dApp drops a message whose senderId is not that of the wallet it is paired with.
+  const senderId = await getSenderId(await client.beaconId)
+  const serialized = await serializer.serialize({ ...(response as object), senderId })
   const encrypted = await encryptCryptoboxPayload(serialized, sharedKey.send)
 
   const tabs = await chrome.tabs.query({})

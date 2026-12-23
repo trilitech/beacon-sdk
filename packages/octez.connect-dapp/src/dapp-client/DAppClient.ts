@@ -90,10 +90,7 @@ import {
   Logger,
   ClientEvents,
   StorageValidator,
-  SDK_VERSION,
-  IndexedDBStorage,
   MultiTabChannel,
-  BACKEND_URL,
   getError,
   usesWrappedMessages,
   buildErrorContext,
@@ -145,8 +142,7 @@ import {
   isBrowser,
   isDesktop,
   isMobileOS,
-  isIOS,
-  currentOS
+  isIOS
 } from '@tezos-x/octez.connect-ui'
 import { WalletConnectTransport } from '@tezos-x/octez.connect-transport-walletconnect'
 import { messageEvents } from '../beacon-message-events'
@@ -160,6 +156,11 @@ import { DappWalletConnectTransport } from '../transports/DappWalletConnectTrans
 import { DAppClientOptions } from './DAppClientOptions'
 
 const logger = new Logger('DAppClient')
+
+// One account as a blockchain parser returns it from a permission response.
+type AccountEntry = Awaited<
+  ReturnType<Blockchain['getAccountInfosFromPermissionResponse']>
+>[number]
 
 // Surfaced when a permission response yields zero account records.
 const EMPTY_PERMISSION_ACCOUNTS_MESSAGE =
@@ -188,13 +189,6 @@ export class DAppClient extends Client {
    * Automatically switch between apps on Mobile Devices (Enabled by Default)
    */
   private readonly enableAppSwitching: boolean
-
-  /**
-   * Enable metrics tracking (Disabled by Default)
-   */
-  private enableMetrics?: boolean
-
-  private userId?: string
 
   public network: Network
 
@@ -270,8 +264,6 @@ export class DAppClient extends Client {
 
   private readonly storageValidator: StorageValidator
 
-  private readonly beaconIDB = new IndexedDBStorage('beacon', ['bug_report', 'metrics'])
-
   private debounceSetActiveAccount: boolean = false
 
   private readonly multiTabChannel = new MultiTabChannel(
@@ -316,8 +308,6 @@ export class DAppClient extends Client {
     this.enableAppSwitching =
       config.enableAppSwitching === undefined ? true : Boolean(config.enableAppSwitching)
 
-    this.enableMetrics = config.enableMetrics ? true : false
-
     this.requiredMinimumVersion = resolveRequiredMinimumVersion(config.requiredMinimumVersion)
 
     // Tezos is the default chain: the wrapped-only pipeline routes every
@@ -325,6 +315,8 @@ export class DAppClient extends Client {
     // longer a consumer obligation. addBlockchain stays public — a later
     // registration under 'tezos' overrides this default.
     this.addBlockchain(new TezosBlockchain())
+
+    this.removeRetiredReportingData()
 
     // Subscribe to storage changes and update the active account if it changes on other tabs
     this.storage.subscribeToStorageChanged(async (event) => {
@@ -342,11 +334,6 @@ export class DAppClient extends Client {
             const account = await this.getAccount(accountIdentifier)
             this.setActiveAccount(account)
           }
-
-          return
-        }
-        if (event.key === this.storage.getPrefixedKey(StorageKey.ENABLE_METRICS)) {
-          this.enableMetrics = Boolean(await this.storage.get(StorageKey.ENABLE_METRICS))
 
           return
         }
@@ -631,28 +618,31 @@ export class DAppClient extends Client {
         }
       })
       .catch((err) => logger.error(err.message))
+  }
 
-    this.sendMetrics(
-      `enable-metrics?${  this.addQueryParam('version', SDK_VERSION)}`,
-      undefined,
-      (res) => {
-        if (!res.ok) {
-          res.status === 426
-            ? console.error('Metrics are no longer supported for this version, please upgrade.')
-            : console.warn(
-                'Network error encountered. Metrics sharing have been automatically disabled.'
-              )
-        }
-        this.enableMetrics = res.ok
-        this.storage.set(StorageKey.ENABLE_METRICS, res.ok)
-      },
-      () => {
-        this.enableMetrics = false
-        this.storage.set(StorageKey.ENABLE_METRICS, false)
+  /**
+   * SDK versions before the papers.tech backend was removed stored metrics, bug-report copies and a
+   * user id on the device. Nothing reads them any more, so delete what is left. Fire-and-forget:
+   * the delete of the `beacon` database waits while a tab with an old SDK version keeps it open.
+   * Not WalletConnect's database (`WALLET_CONNECT_V2_INDEXED_DB`).
+   */
+  private removeRetiredReportingData() {
+    for (const key of [
+      StorageKey.USER_ID,
+      StorageKey.ENABLE_METRICS,
+      StorageKey.BEACON_LAST_ERROR
+    ]) {
+      this.storage.delete(key).catch((error) => logger.log('removeRetiredReportingData', error))
+    }
+
+    if (typeof indexedDB !== 'undefined') {
+      try {
+        indexedDB.deleteDatabase('beacon')
+      } catch (error) {
+        // e.g. SecurityError on an opaque origin (sandboxed iframe)
+        logger.log('removeRetiredReportingData', error)
       }
-    )
-
-    this.initUserID().catch((err) => logger.error(err.message))
+    }
   }
 
   private async checkIfBCLeaderExists() {
@@ -727,37 +717,6 @@ export class DAppClient extends Client {
     isV3
       ? this.makeRequestV3(message.data, message.id)
       : this.makeRequest(message.data, false, message.id)
-  }
-
-  private async createStateSnapshot() {
-    if (!localStorage || !this.enableMetrics) {
-      return
-    }
-    const keys = Object.values(StorageKey).filter(
-      (key) => !key.includes('wc@2') && !key.includes('secret') && !key.includes('account')
-    ) as unknown as StorageKey[]
-
-    try {
-      for (const key of keys) {
-        await this.beaconIDB.set(key, this.storage.getPrefixedKey(key))
-      }
-    } catch (err: any) {
-      logger.error('createStateSnapshot', err.message)
-    }
-  }
-
-  private async initUserID() {
-    const id = await this.storage.get(StorageKey.USER_ID)
-
-    if (id) {
-      this.userId = id
-
-      return
-    }
-
-    this.userId = await generateGUID()
-
-    this.storage.set(StorageKey.USER_ID, this.userId)
   }
 
   /**
@@ -936,7 +895,6 @@ export class DAppClient extends Client {
    * If you wish to disconnect your dApp, use `disconnect` instead.
    */
   async destroy(): Promise<void> {
-    await this.createStateSnapshot()
     await this.dropTransports()
     await super.destroy()
   }
@@ -1000,6 +958,7 @@ export class DAppClient extends Client {
           } else if (origin === Origin.P2P) {
             resolve(await super.init(this.p2pTransport))
           } else if (origin === Origin.WALLETCONNECT && this.walletConnectTransport) {
+            this.bindWalletConnectSession(activeAccount)
             resolve(await super.init(this.walletConnectTransport))
           } else {
             // The persisted active account was paired over WalletConnect but WC
@@ -1086,10 +1045,6 @@ export class DAppClient extends Client {
             logger.log('init', 'ABORTED')
             // Popup closed: replies to the QR code / request it showed no longer count.
             stopListening()
-            this.sendMetrics(
-              'performance-metrics/save',
-              await this.buildPayload('connect', 'abort')
-            )
             await Promise.all([
               walletConnectTransport?.disconnect(),
               // Disconnects postMessage and P2P -- `postMessageTransport` above
@@ -1288,6 +1243,7 @@ export class DAppClient extends Client {
       } else if (origin === Origin.P2P) {
         await this.setTransport(this.p2pTransport)
       } else if (origin === Origin.WALLETCONNECT && this.walletConnectTransport) {
+        this.bindWalletConnectSession(account)
         await this.setTransport(this.walletConnectTransport)
         this.walletConnectTransport.forceUpdate('INIT')
       } else if (origin === Origin.WALLETCONNECT) {
@@ -1383,72 +1339,6 @@ export class DAppClient extends Client {
     }
 
     window.location = link
-  }
-
-  private addQueryParam(paramName: string, paramValue: string): string {
-    return `${paramName  }=${  paramValue}`
-  }
-
-  private async buildPayload(
-    action: 'connect' | 'message' | 'disconnect',
-    status: 'start' | 'abort' | 'success' | 'error'
-  ): Promise<RequestInit> {
-    const wallet = await this.storage.get(StorageKey.LAST_SELECTED_WALLET)
-    const transport = this._activeAccount.isResolved()
-      ? ((await this.getActiveAccount())?.origin.type ?? 'UNKNOWN')
-      : 'UNKNOWN'
-
-    return {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        userId: this.userId,
-        os: currentOS(),
-        walletName: wallet?.name ?? 'init',
-        walletType: wallet?.type ?? 'init',
-        sdkVersion: SDK_VERSION,
-        transport,
-        time: new Date(),
-        action,
-        status
-      })
-    }
-  }
-
-  private async updateMetricsStorage(payload: string) {
-    const queue = await this.beaconIDB.getAllKeys('metrics')
-
-    if (queue.length >= 1000) {
-      const key = queue.shift()!
-      this.beaconIDB.delete(key.toString(), 'metrics')
-    }
-
-    this.beaconIDB.set(String(Date.now()), payload, 'metrics')
-  }
-
-  private sendMetrics(
-    uri: string,
-    options?: RequestInit,
-    thenHandler?: (res: Response) => void,
-    catchHandler?: (err: Error) => void
-  ) {
-    if (!this.enableMetrics && uri === 'performance-metrics/save') {
-      options && this.updateMetricsStorage(options.body as string)
-    }
-    if (!this.enableMetrics) {
-      return
-    }
-
-    fetch(`${BACKEND_URL}/${uri}`, options)
-      .then((res) => thenHandler && thenHandler(res))
-      .catch((err: Error) => {
-        console.warn('Network error encountered. Metrics sharing have been automatically disabled.')
-        logger.error(err.message)
-        this.enableMetrics = false // in the event of a network error, stop sending metrics
-        catchHandler && catchHandler(err)
-      })
   }
 
   private async checkMakeRequest() {
@@ -1651,8 +1541,6 @@ export class DAppClient extends Client {
 
     logger.log('REQUESTION PERMIMISSION V3', 'xxx', request)
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('connect', 'start'))
-
     const logId = `makeRequestV3 ${Date.now()}`
     logger.time(true, logId)
 
@@ -1666,8 +1554,6 @@ export class DAppClient extends Client {
     )
     logger.time(false, logId)
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('connect', 'start'))
-
     logger.log('RESPONSE V3', response, connectionInfo)
 
     // The version stamp lives on the wrapper envelope, not the inner payload;
@@ -1675,15 +1561,46 @@ export class DAppClient extends Client {
     // misrouting v4 responses when no peer is persisted yet.
     const walletPeerV3 = await this.getPeer()
     const walletPeerVersionV3: string = effectivePeerVersion(walletPeerV3) ?? response.version
-    const partialAccountInfos = await blockchain.getAccountInfosFromPermissionResponse(
+    const parsedEntries = await this.parseAccountEntries(
+      blockchain,
       response.message,
       walletPeerVersionV3
     )
+    const keptEntries = await this.dropAccountsWithMismatchedKey(
+      parsedEntries,
+      blockchain.identifier,
+      connectionInfo.origin,
+      (response.message.blockchainData as { walletType?: string }).walletType
+    )
+    const keyCheckedAccountInfos = keptEntries.map((e) => e.partial)
 
-    const blockchainDataScopes = (
-      response.message.blockchainData as { scopes?: PermissionScope[] }
-    ).scopes
-    const accountInfos: AccountInfo[] = partialAccountInfos.map(
+    // Neither the stored `chainData` nor the returned message may carry an
+    // entry that was refused above.
+    const originalData = response.message.blockchainData as {
+      accounts?: Record<string, unknown>
+    }
+    const originalAccounts = originalData.accounts
+    const responseMessage: PermissionResponseV3 =
+      keptEntries.length < parsedEntries.length &&
+      originalAccounts &&
+      typeof originalAccounts === 'object' &&
+      !Array.isArray(originalAccounts)
+        ? ({
+            ...response.message,
+            blockchainData: {
+              ...response.message.blockchainData,
+              accounts: Object.fromEntries(
+                keptEntries
+                  .filter((e) => e.chainKey !== undefined)
+                  .map((e) => [e.chainKey as string, originalAccounts[e.chainKey as string]])
+              )
+            }
+          } as PermissionResponseV3)
+        : response.message
+
+    const blockchainDataScopes = (responseMessage.blockchainData as { scopes?: PermissionScope[] })
+      .scopes
+    const accountInfos: AccountInfo[] = keyCheckedAccountInfos.map(
       (p) =>
         ({
           accountIdentifier: p.accountId,
@@ -1697,7 +1614,7 @@ export class DAppClient extends Client {
           network: p.network,
           scopes: blockchainDataScopes ?? p.scopes,
           connectedAt: new Date().getTime(),
-          chainData: response.message.blockchainData
+          chainData: responseMessage.blockchainData
         } as unknown as AccountInfo)
     )
 
@@ -1713,7 +1630,7 @@ export class DAppClient extends Client {
     await blockchain.handleResponse({
       request,
       account: accountInfo,
-      output: response,
+      output: { ...response, message: responseMessage },
       blockExplorer: this.blockExplorer,
       connectionContext: connectionInfo,
       walletInfo: await this.getWalletInfo()
@@ -1732,7 +1649,7 @@ export class DAppClient extends Client {
     })
 
     // return output
-    return response.message
+    return responseMessage
   }
 
   public async request(input: BlockchainRequestV3): Promise<BlockchainResponseV3> {
@@ -1755,8 +1672,6 @@ export class DAppClient extends Client {
       accountId: activeAccount.accountIdentifier
     }
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
-
     const logId = `makeRequestV3 ${Date.now()}`
     logger.time(true, logId)
     const res = (await this.checkMakeRequest())
@@ -1772,7 +1687,6 @@ export class DAppClient extends Client {
       logId
     )
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     await blockchain.handleResponse({
       request,
@@ -1864,8 +1778,6 @@ export class DAppClient extends Client {
 
     this.analytics.track('event', 'DAppClient', 'Permission requested')
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('connect', 'start'))
-
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
 
@@ -1876,7 +1788,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('connect', 'success'))
 
     logger.log('requestPermissions', '######## MESSAGE #######')
     logger.log('requestPermissions', message)
@@ -1904,37 +1815,52 @@ export class DAppClient extends Client {
         : null
     let accountInfo: AccountInfo | undefined
 
-    if (isV4Session) {
-      const requestedNetworks: string[] = (request.networks ?? []).map((n) =>
-        normalizeTezosCaip2(n.chainId)
-      )
-      const servedChainIds: string[] = multiNetworkAccounts
-        ? Object.keys(multiNetworkAccounts).map(normalizeTezosCaip2)
-        : []
+    let returnedAccounts: PermissionResponseAccounts | undefined
+    const requestedNetworks: string[] = (request.networks ?? []).map((n) =>
+      normalizeTezosCaip2(n.chainId)
+    )
 
-      const isMinimumVersionV4OrHigher = isMultiNetworkVersion(this.requiredMinimumVersion)
-      // Reject silently-degraded responses: a v4 session with >=2 networks
-      // requested but no accounts fanout returned.
-      if (requestedNetworks.length >= 2 && isMinimumVersionV4OrHigher) {
-        const missing = requestedNetworks.filter((c) => !servedChainIds.includes(c))
-        if (missing.length > 0) {
-          throw new NetworksUnsupportedBeaconError({
-            requestedNetworks,
-            unsupportedNetworks: missing
-          })
-        }
-      }
+    if (isV4Session && !multiNetworkAccounts) {
+      this.assertRequestedNetworksServed(requestedNetworks, [])
     }
 
     if (isV4Session && multiNetworkAccounts) {
-      const builtAccounts = await this.buildAccountInfosFromV4Fanout(
+      const built = await this.buildAccountInfosFromV4Fanout(
         message,
         multiNetworkAccounts,
         walletPeerVersion ?? '0',
         connectionInfo
       )
+      // A network whose entry was refused counts as not served.
+      const droppedChainIds = built.droppedKeys.map(normalizeTezosCaip2)
+      this.assertRequestedNetworksServed(
+        requestedNetworks,
+        Object.keys(multiNetworkAccounts)
+          .map(normalizeTezosCaip2)
+          .filter((c) => !droppedChainIds.includes(c))
+      )
+      // The first requested network is the primary one: never let the
+      // active account move to another network because its entry was refused.
+      const primaryNetwork = requestedNetworks[0]
+      if (primaryNetwork && droppedChainIds.includes(primaryNetwork)) {
+        throw new NetworksUnsupportedBeaconError({
+          requestedNetworks,
+          unsupportedNetworks: [primaryNetwork]
+        })
+      }
+      const ordered = [...built.entries].sort(
+        (x, y) =>
+          Number(normalizeTezosCaip2(y.key) === primaryNetwork) -
+          Number(normalizeTezosCaip2(x.key) === primaryNetwork)
+      )
+      const builtAccounts = ordered.map((e) => e.account)
       await this.accountManager.addAccounts(builtAccounts)
       accountInfo = builtAccounts[0]
+      if (built.droppedKeys.length > 0) {
+        returnedAccounts = Object.fromEntries(
+          ordered.map((e) => [e.key, multiNetworkAccounts[e.key]])
+        )
+      }
       if (!accountInfo) {
         throw new Error(
           EMPTY_PERMISSION_ACCOUNTS_MESSAGE
@@ -1956,6 +1882,9 @@ export class DAppClient extends Client {
 
     const output: PermissionResponseOutput = {
       ...message,
+      ...(returnedAccounts
+        ? { accounts: returnedAccounts, publicKey: accountInfo.publicKey ?? message.publicKey }
+        : {}),
       walletKey: accountInfo.walletKey,
       address: accountInfo.address,
       accountInfo
@@ -2003,7 +1932,6 @@ export class DAppClient extends Client {
       payload: input.payload
     }
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
     const res = (await this.checkMakeRequest())
@@ -2012,7 +1940,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     this.analytics.track(
       'event',
@@ -2148,7 +2075,6 @@ export class DAppClient extends Client {
       sourceAddress: input.sourceAddress || activeAccount.address
     }
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
     const res = (await this.checkMakeRequest())
@@ -2157,7 +2083,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     await this.notifySuccess(request, {
       account: activeAccount,
@@ -2259,7 +2184,6 @@ export class DAppClient extends Client {
 
     this.analytics.track('event', 'DAppClient', 'Operation requested')
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
 
@@ -2269,7 +2193,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     await this.notifySuccess(request, {
       account: activeAccount,
@@ -2311,7 +2234,6 @@ export class DAppClient extends Client {
 
     this.analytics.track('event', 'DAppClient', 'Broadcast requested')
 
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'start'))
     const logId = `makeRequest ${Date.now()}`
     logger.time(true, logId)
     const res = (await this.checkMakeRequest())
@@ -2320,7 +2242,6 @@ export class DAppClient extends Client {
 
     const { message, connectionInfo } = await this.requireResponse(res, request, logId)
     logger.time(false, logId)
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'success'))
 
     await this.notifySuccess(request, {
       network: this.network,
@@ -2452,14 +2373,10 @@ export class DAppClient extends Client {
     } catch (requestError) {
       const error = requestError as ErrorResponse | AbortedBeaconError
       if (error instanceof AbortedBeaconError) {
-        this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'abort'))
         logger.time(false, logId)
         throw error
       }
       const errorResponse = error
-      errorResponse.errorType === BeaconErrorType.ABORTED_ERROR
-        ? this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'abort'))
-        : this.sendMetrics('performance-metrics/save', await this.buildPayload('message', 'error'))
       logger.time(false, logId)
       throw await this.handleRequestError(request, errorResponse)
     }
@@ -3370,9 +3287,6 @@ export class DAppClient extends Client {
       throw new Error('Not connected.')
     }
 
-    await this.createStateSnapshot()
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('disconnect', 'start'))
-
     const peers = await transport.getPeers()
     if (peers.length > 0) {
       const shouldNotifyPeers = !(transport instanceof WalletConnectTransport)
@@ -3391,7 +3305,6 @@ export class DAppClient extends Client {
     this._initPromise = undefined
     this._initPromiseReject = undefined
     this.isInitPending = false
-    this.sendMetrics('performance-metrics/save', await this.buildPayload('disconnect', 'success'))
   }
 
   /**
@@ -3479,6 +3392,121 @@ export class DAppClient extends Client {
     return notificationResponse.json()
   }
 
+  // Throws when the dApp required multi-network support (minimum version 4),
+  // asked for two or more networks and some of them are not served.
+  private assertRequestedNetworksServed(requested: string[], served: string[]): void {
+    if (requested.length < 2 || !isMultiNetworkVersion(this.requiredMinimumVersion)) {
+      return
+    }
+    const missing = requested.filter((c) => !served.includes(c))
+    if (missing.length > 0) {
+      throw new NetworksUnsupportedBeaconError({
+        requestedNetworks: requested,
+        unsupportedNetworks: missing
+      })
+    }
+  }
+
+  // Run the blockchain's parser on a permission response. A Tezos multi-network
+  // fanout is parsed one network at a time so each parsed account stays tied to
+  // the key it came under; any other shape is parsed in one go.
+  private async parseAccountEntries(
+    blockchain: Blockchain,
+    permissionResponse: PermissionResponseV3,
+    peerVersion: string
+  ): Promise<{ chainKey?: string; partial: AccountEntry; address: string; publicKey: string }[]> {
+    const data = permissionResponse.blockchainData as {
+      accounts?: Record<string, unknown>
+    }
+    const fanout = data?.accounts
+    const perNetwork =
+      blockchain.identifier === 'tezos' &&
+      isMultiNetworkVersion(peerVersion) &&
+      Boolean(fanout) &&
+      typeof fanout === 'object' &&
+      !Array.isArray(fanout)
+
+    const calls: { chainKey?: string; response: PermissionResponseV3 }[] = perNetwork
+      ? Object.entries(fanout ?? {}).map(([chainKey, raw]) => ({
+          chainKey,
+          response: {
+            ...permissionResponse,
+            blockchainData: { ...permissionResponse.blockchainData, accounts: { [chainKey]: raw } }
+          } as PermissionResponseV3
+        }))
+      : [{ response: permissionResponse }]
+
+    const entries: {
+      chainKey?: string
+      partial: AccountEntry
+      address: string
+      publicKey: string
+    }[] = []
+    for (const call of calls) {
+      const partials = await blockchain.getAccountInfosFromPermissionResponse(
+        call.response,
+        peerVersion
+      )
+      for (const partial of partials) {
+        entries.push({
+          chainKey: call.chainKey,
+          partial,
+          address: partial.address,
+          publicKey: partial.publicKey
+        })
+      }
+    }
+
+    return entries
+  }
+
+  /**
+   * Keep only the entries of a permission response whose address is derived
+   * from the public key they carry, as `onNewAccount` requires for a single
+   * account. An entry that has both fields but whose key does not derive the
+   * address, or whose key cannot be parsed, is dropped with a warning; the
+   * callers then fail with EMPTY_PERMISSION_ACCOUNTS_MESSAGE if none is left.
+   * The public key a parser copies from the top level of the response onto an
+   * entry counts as that entry's key. Entries with no address or no key, other
+   * blockchains (their keys and addresses follow other rules), abstracted
+   * accounts at a KT1 address (their key never derives it) and WalletConnect
+   * (checked in its transport) are kept as they are. This is the one place to
+   * add further exemptions.
+   */
+  private async dropAccountsWithMismatchedKey<T extends { address?: string; publicKey?: string }>(
+    entries: T[],
+    blockchainIdentifier: string,
+    origin: Origin,
+    walletType: string | undefined
+  ): Promise<T[]> {
+    if (blockchainIdentifier !== 'tezos' || origin === Origin.WALLETCONNECT) {
+      return entries
+    }
+
+    const kept: T[] = []
+    for (const entry of entries) {
+      if (!entry.address || !entry.publicKey) {
+        kept.push(entry)
+        continue
+      }
+      if (walletType === 'abstracted_account' && entry.address.startsWith(CONTRACT_PREFIX)) {
+        kept.push(entry)
+        continue
+      }
+      const derived = await getAddressFromPublicKey(entry.publicKey).catch(() => undefined)
+      if (derived === entry.address) {
+        kept.push(entry)
+      } else {
+        logger.warn(
+          'dropAccountsWithMismatchedKey',
+          `Dropping account "${entry.address}": its public key does not match the address`
+        )
+      }
+    }
+
+    return kept
+  }
+
   // Delegate the per-network unpacking to the Tezos blockchain plug-in (the
   // single owner of the v4 fanout shape) and enrich each returned record with
   // the envelope-level AccountInfo metadata that the parser doesn't see.
@@ -3487,7 +3515,10 @@ export class DAppClient extends Client {
     fanout: PermissionResponseAccounts,
     peerVersion: string,
     connectionInfo: ConnectionContext
-  ): Promise<AccountInfo[]> {
+  ): Promise<{
+    entries: { key: string; account: AccountInfo }[]
+    droppedKeys: string[]
+  }> {
     // Keyed by the CAIP-2 namespace `'tezos'`, which is also the wire-format
     // `blockchainIdentifier` carried by PermissionRequestV3/Response. The
     // dApp must have registered `new TezosBlockchain()` via `addBlockchain`
@@ -3519,15 +3550,27 @@ export class DAppClient extends Client {
       }
     } as unknown as PermissionResponseV3<'tezos'>
 
-    const partials = await tezosBlockchain.getAccountInfosFromPermissionResponse(
+    const parsedEntries = await this.parseAccountEntries(
+      tezosBlockchain,
       synthesizedResponse,
       peerVersion
     )
 
     const walletKey = (await this.storage.get(StorageKey.LAST_SELECTED_WALLET))?.key
 
-    return Promise.all(
-      partials.map(async (p) => {
+    const keptEntries = await this.dropAccountsWithMismatchedKey(
+      parsedEntries,
+      'tezos',
+      connectionInfo.origin,
+      message.walletType
+    )
+    const droppedKeys = parsedEntries
+      .filter((e) => !keptEntries.includes(e))
+      .map((e) => e.chainKey as string)
+
+    const entries = await Promise.all(
+      keptEntries.map(async (entry) => {
+        const p = entry.partial
         if (!p.publicKey && !p.address) {
           throw new Error('PublicKey or Address must be defined for multi-network account')
         }
@@ -3537,7 +3580,7 @@ export class DAppClient extends Client {
         const accountIdentifier =
           p.address || !p.network ? p.accountId : await getAccountIdentifier(address, p.network)
 
-        return {
+        const account: AccountInfo = {
           accountIdentifier,
           senderId: message.senderId,
           origin: {
@@ -3561,8 +3604,25 @@ export class DAppClient extends Client {
             ? { hasVerifiedChallenge: false }
             : {})
         }
+
+        return { key: entry.chainKey as string, account }
       })
     )
+
+    return { entries, droppedKeys }
+  }
+
+  /**
+   * Bind the transport's session restore to the WalletConnect session behind
+   * the account. The getter re-reads the stored account, since another tab may
+   * have replaced the session for the same address.
+   */
+  private bindWalletConnectSession(account: AccountInfo): void {
+    this.walletConnectTransport?.setPreferredSessionTopic(account.senderId, async () => {
+      const stored = await this.accountManager.getAccount(account.accountIdentifier)
+
+      return stored?.senderId
+    })
   }
 
   /**
@@ -3573,11 +3633,21 @@ export class DAppClient extends Client {
     senderId: string,
     connectionInfo: ConnectionContext
   ): Promise<boolean> {
-    if (connectionInfo.origin === Origin.WALLETCONNECT) {
-      return true
-    }
     await this.activeAccountLoaded
     const active = await this.getActiveAccount()
+
+    if (connectionInfo.origin === Origin.WALLETCONNECT) {
+      // The WalletConnect transport stamps messages with the session topic as
+      // senderId; its connection id is the dApp's own listening key.
+      if (!active || active.origin.type !== Origin.WALLETCONNECT) {
+        return false
+      }
+      // Another tab may have replaced the session for the same address: the
+      // stored account is current, the in-memory copy can be stale.
+      const stored = await this.accountManager.getAccount(active.accountIdentifier)
+
+      return (stored?.senderId ?? active.senderId) === senderId
+    }
 
     return Boolean(
       active &&
@@ -3611,7 +3681,14 @@ export class DAppClient extends Client {
       return false
     }
 
-    return true // WalletConnect: unchanged, see isActiveWallet
+    // WalletConnect: once a WalletConnect account is stored, only its session
+    // (senderId = session topic) counts as paired. With none stored there is
+    // nothing to confuse the sender with, so a disconnect still resets state.
+    const accounts = (await this.accountManager.getAccounts()).filter(
+      (account) => account.origin.type === Origin.WALLETCONNECT
+    )
+
+    return accounts.length === 0 || accounts.some((account) => account.senderId === senderId)
   }
 
   /**
@@ -3624,13 +3701,21 @@ export class DAppClient extends Client {
     connectionInfo: ConnectionContext,
     handleDisconnect: (end?: boolean) => Promise<void>
   ): Promise<void> {
+    await this.activeAccountLoaded
+    const active = await this.getActiveAccount()
+    if (connectionInfo.origin === Origin.WALLETCONNECT && !active) {
+      // No active account (e.g. after a logout, with older accounts still
+      // stored): a disconnect from a freshly paired session must still reset
+      // the dApp. This only affects the reset path, not change-account.
+      await handleDisconnect(true)
+
+      return
+    }
     if (!(await this.isPairedWallet(senderId, connectionInfo))) {
       logger.warn('handleResponse', 'ignoring disconnect from an unknown wallet')
 
       return
     }
-    await this.activeAccountLoaded
-    const active = await this.getActiveAccount()
     const endSession = !active || (await this.isActiveWallet(senderId, connectionInfo))
     await handleDisconnect(endSession)
   }
@@ -3658,7 +3743,7 @@ export class DAppClient extends Client {
       message.walletType !== 'abstracted_account'
     ) {
       const derived = await getAddressFromPublicKey(publicKey).catch(() => undefined)
-      if (derived && derived !== message.address) {
+      if (derived !== message.address) {
         throw new Error(`Address "${message.address}" does not match its public key`)
       }
     }
