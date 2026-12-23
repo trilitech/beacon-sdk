@@ -6,7 +6,6 @@ import {
   AppMetadataManager,
   getSenderId,
   Logger,
-  NOTIFICATION_ORACLE_URL,
   usesWrappedMessages,
   Transport
 } from '@tezos-x/octez.connect-core'
@@ -57,6 +56,22 @@ const logger = new Logger('WalletClient')
 
 /** How long removing a dApp waits for the disconnect message before it goes ahead anyway. */
 const DISCONNECT_SEND_TIMEOUT_MS = 5000
+
+/**
+ * The SDK used to default the notification oracle to a papers.tech server, which has been shut
+ * down. Wallets must now pass their own oracle URL; fail loudly instead of calling a dead host.
+ */
+const assertOracleUrl: (
+  oracleUrl: string | undefined,
+  method: 'getRegisterPushChallenge' | 'registerPush'
+) => asserts oracleUrl is string = (oracleUrl, method) => {
+  if (typeof oracleUrl !== 'string' || oracleUrl.trim() === '') {
+    throw new Error(
+      `WalletClient.${method}: an oracleUrl is required. The default papers.tech notification ` +
+        'oracle has been shut down, so pass the URL of your own notification oracle.'
+    )
+  }
+}
 
 /**
  * @publicapi
@@ -254,11 +269,18 @@ export class WalletClient extends Client {
     return this._connect()
   }
 
+  /**
+   * Fetch a push-notification registration challenge from a notification oracle.
+   *
+   * @param oracleUrl URL of your notification oracle. Required: there is no default since the
+   * papers.tech notification oracle was shut down. Omitting it throws.
+   */
   public async getRegisterPushChallenge(
     backendUrl: string,
     accountPublicKey: string,
-    oracleUrl: string = NOTIFICATION_ORACLE_URL
+    oracleUrl?: string
   ) {
+    assertOracleUrl(oracleUrl, 'getRegisterPushChallenge')
     // Check if account is already registered
     const challengeResponse = await fetch(`${oracleUrl}/challenge`)
     if (!challengeResponse.ok) {
@@ -285,6 +307,13 @@ export class WalletClient extends Client {
     }
   }
 
+  /**
+   * Register a device for push notifications with a notification oracle.
+   *
+   * @param oracleUrl URL of your notification oracle. Required: there is no default since the
+   * papers.tech notification oracle was shut down. Omitting it throws (unless a token for this
+   * account and backend is already stored, in which case it is returned without a network call).
+   */
   public async registerPush(
     challenge: { id: string; timestamp: string },
     signature: string,
@@ -292,7 +321,7 @@ export class WalletClient extends Client {
     accountPublicKey: string,
     protocolIdentifier: string,
     deviceId: string,
-    oracleUrl: string = NOTIFICATION_ORACLE_URL
+    oracleUrl?: string
   ): Promise<PushToken> {
     const tokens = await this.storage.get(StorageKey.PUSH_TOKENS)
     const token = tokens.find(
@@ -301,6 +330,8 @@ export class WalletClient extends Client {
     if (token) {
       return token
     }
+
+    assertOracleUrl(oracleUrl, 'registerPush')
 
     const registerResponse = await fetch(`${oracleUrl}/register`, {
       method: 'POST',
