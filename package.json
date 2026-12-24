@@ -52,7 +52,6 @@
     "check:sourcemaps": "node scripts/check-sourcemaps.mjs",
     "check-version": "npm run check:versions",
     "version:sync": "node scripts/set-workspace-version.mjs",
-    "readmes:sync": "node scripts/sync-package-readmes.mjs",
     "typedoc": "typedoc",
     "publish:packages": "node scripts/publish-workspaces.mjs",
     "build:ui": "cd packages/octez.connect-ui && npm run tsc && cd ../.. && npm run webpack:sdk"

@@ -611,18 +611,19 @@ export class WalletClient extends Client {
   /**
    * Removes a dApp and its permissions.
    *
-   * With `sendDisconnectToPeer`, the dApp is told first and removed afterwards. It stays paired
+   * By default the dApp is told first and removed afterwards. It stays paired
    * while the send runs, for up to 5 seconds, and is removed even if the send fails or is still
    * pending then. The returned promise rejects, after the removal, if the send failed within those
    * 5 seconds; a send still pending then is not waited for or reported. Resolving does not prove
    * that the dApp got the message: the P2P transport only logs a message that the relay refuses.
    *
    * @param peer The dApp to remove
-   * @param sendDisconnectToPeer Whether to tell the dApp that the session has ended
+   * @param sendDisconnectToPeer Whether to tell the dApp that the session has ended. Defaults to
+   * `true`; pass `false` to remove the dApp without telling it.
    */
   public async removePeer(
     peer: ExtendedP2PPairingResponse,
-    sendDisconnectToPeer: boolean = false
+    sendDisconnectToPeer: boolean = true
   ): Promise<void> {
     const transport = await this.transport
     const disconnects = sendDisconnectToPeer ? [this.sendDisconnectToPeer(peer, transport)] : []
@@ -644,9 +645,10 @@ export class WalletClient extends Client {
    * Only permissions of paired dApps are removed; to also clear any left without a dApp (a full
    * reset), call `removeAllPermissions()`.
    *
-   * @param sendDisconnectToPeers Whether to tell the dApps that the session has ended
+   * @param sendDisconnectToPeers Whether to tell the dApps that the session has ended. Defaults to
+   * `true`; pass `false` to remove them without telling them.
    */
-  public async removeAllPeers(sendDisconnectToPeers: boolean = false): Promise<void> {
+  public async removeAllPeers(sendDisconnectToPeers: boolean = true): Promise<void> {
     const transport = await this.transport
     const disconnects = sendDisconnectToPeers
       ? (await transport.getPeers()).map(async (peer) => this.sendDisconnectToPeer(peer, transport))
@@ -1020,7 +1022,8 @@ export class WalletClient extends Client {
     }
 
     if (peer) {
-      await this.removePeer(peer as any)
+      // The dApp ended the session itself: don't send a disconnect back to it
+      await this.removePeer(peer as ExtendedP2PPairingResponse, false)
     }
 
     return

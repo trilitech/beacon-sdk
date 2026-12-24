@@ -46,7 +46,7 @@ For text, prefer a framed message: `05` + `01` + 4-byte big-endian byte length +
 
 ## Removing a dApp
 
-Removing the last permission of a dApp should end the session and tell the dApp. `removePermission` does neither, so call `removePeer(peer, true)` at that point. It sends the disconnect message first, then removes the dApp and its permissions, even if the message cannot be sent. Delivery is not guaranteed, for example when the relay is down. Without `true` the dApp is not told and keeps showing itself as connected.
+Removing the last permission of a dApp should end the session and tell the dApp. `removePermission` does neither, so call `removePeer(peer)` at that point. It sends the disconnect message first, then removes the dApp and its permissions, even if the message cannot be sent. Delivery is not guaranteed, for example when the relay is down. `removeAllPeers()` does the same for every dApp. Pass `false` to either to remove without telling the dApp; it then keeps showing itself as connected. Before 5.1.0 the default was `false`.
 
 ## Package provenance
 
