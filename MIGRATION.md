@@ -266,3 +266,18 @@ transparent to integrators.
 
 *Applies to `@tezos-x/octez.connect-*` `5.0.4` and later. Package names and
 Node/npm engine requirements are unchanged from v4.8.6.*
+
+---
+
+## 6. 5.1.0 — behaviour changes
+
+### Wallet
+
+- **`WalletClient.removePeer(peer)` and `removeAllPeers()` now tell the dApp by
+  default.** Before 5.1.0 they removed the dApp silently unless you passed
+  `true`, so the dApp kept showing itself as connected.
+- Removing can now take up to 5 seconds when the relay is down, and the call
+  rejects (after removing) if the disconnect message fails to send. Catch the
+  error if you did not before.
+- To keep the old behaviour, pass `false`: `removePeer(peer, false)`,
+  `removeAllPeers(false)`.

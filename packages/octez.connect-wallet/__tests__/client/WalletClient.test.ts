@@ -379,9 +379,24 @@ describe('WalletClient', () => {
       await expect(client.getPermissions()).resolves.toEqual([permissionOf(peerB)])
     })
 
-    it('neither method tells the dApp by default', async () => {
+    it('both methods tell the dApp by default', async () => {
       await client.removePeer(peerA)
       await client.removeAllPeers()
+
+      expect(events).toEqual([
+        'told pk-A',
+        'removed pk-A',
+        'permissions left: sender-B',
+        'told pk-A',
+        'told pk-B',
+        'removed all',
+        'permissions left: '
+      ])
+    })
+
+    it('neither method tells the dApp when passed false', async () => {
+      await client.removePeer(peerA, false)
+      await client.removeAllPeers(false)
 
       expect(send).not.toHaveBeenCalled()
       expect(events).toEqual([
@@ -516,7 +531,24 @@ describe('WalletClient', () => {
       await handle({ id: 'm1', version: '3', senderId: 'paired-sender', type: 'disconnect' })
 
       expect(removePeerSpy).toHaveBeenCalledTimes(1)
-      expect(removePeerSpy).toHaveBeenCalledWith(pairedPeer)
+      expect(removePeerSpy).toHaveBeenCalledWith(pairedPeer, false)
+    })
+
+    it('does not send a disconnect back to a dApp that disconnected', async () => {
+      removePeerSpy.mockRestore()
+      const transport = {
+        getPeers: jest.fn().mockResolvedValue([pairedPeer, otherPeer]),
+        removePeer: jest.fn().mockResolvedValue(undefined)
+      }
+      jest.spyOn(client as any, 'transport', 'get').mockReturnValue(Promise.resolve(transport))
+      const permissionManager = (client as any).permissionManager
+      permissionManager.removePermissionsForSenders = jest.fn().mockResolvedValue(undefined)
+      const send = jest.spyOn(client as any, 'sendDisconnectToPeer').mockResolvedValue(undefined)
+
+      await handle({ id: 'm1', version: '3', senderId: 'paired-sender', type: 'disconnect' })
+
+      expect(transport.removePeer).toHaveBeenCalledWith(pairedPeer)
+      expect(send).not.toHaveBeenCalled()
     })
 
     it('ignores a flat version 3 disconnect from an unknown sender', async () => {
@@ -590,7 +622,7 @@ describe('WalletClient', () => {
           await handle(build(pairedPeer.senderId), { origin: 'p2p', id: pairedPeer.publicKey })
 
           expect(removePeerSpy).toHaveBeenCalledTimes(1)
-          expect(removePeerSpy).toHaveBeenCalledWith(pairedPeer)
+          expect(removePeerSpy).toHaveBeenCalledWith(pairedPeer, false)
         }
       )
 
@@ -607,7 +639,7 @@ describe('WalletClient', () => {
             origin: 'walletconnect',
             id: otherPeer.publicKey
           })
-          expect(removePeerSpy).toHaveBeenCalledWith(otherPeer)
+          expect(removePeerSpy).toHaveBeenCalledWith(otherPeer, false)
         }
       )
 
@@ -634,7 +666,7 @@ describe('WalletClient', () => {
             await handle(build(pairedPeer.senderId), extCtx(pairedPeer.publicKey))
 
             expect(removePeerSpy).toHaveBeenCalledTimes(1)
-            expect(removePeerSpy).toHaveBeenCalledWith(pairedPeer)
+            expect(removePeerSpy).toHaveBeenCalledWith(pairedPeer, false)
           }
         )
 
