@@ -1377,43 +1377,54 @@ export class DAppClient extends Client {
   /**
    * Removes a peer and all the accounts that have been connected through that peer
    *
+   * With `sendDisconnectToPeer`, the wallet is told first and removed afterwards. It stays paired
+   * while the send runs, for up to 5 seconds, and is removed even if the send fails or is still
+   * pending then. The returned promise rejects, after the removal, if the send failed within those
+   * 5 seconds; a send still pending then is not waited for or reported.
+   *
    * @param peer Peer to be removed
+   * @param sendDisconnectToPeer Whether to tell the wallet that the session has ended
    */
   public async removePeer(
     peer: ExtendedPeerInfo,
     sendDisconnectToPeer: boolean = false
   ): Promise<void> {
     const transport = await this.transport
+    const disconnects = sendDisconnectToPeer ? [this.sendDisconnectToPeer(peer, transport)] : []
+    const failures = await this.waitForDisconnects(disconnects)
 
     const removePeerResult = transport.removePeer(peer)
 
     await this.removeAccountsForPeers([peer])
-
-    if (sendDisconnectToPeer) {
-      await this.sendDisconnectToPeer(peer, transport)
+    await removePeerResult
+    if (failures.length > 0) {
+      throw failures[0]
     }
-
-    return removePeerResult
   }
 
   /**
-   * Remove all peers and all accounts that have been connected through those peers
+   * Remove all peers and all accounts that have been connected through those peers.
+   * `sendDisconnectToPeers` works as in `removePeer`; a wallet that cannot be told does not stop
+   * the others from being told or removed.
+   *
+   * @param sendDisconnectToPeers Whether to tell the wallets that the session has ended
    */
   public async removeAllPeers(sendDisconnectToPeers: boolean = false): Promise<void> {
     const transport = await this.transport
+    const disconnects = sendDisconnectToPeers
+      ? (await transport.getPeers()).map(async (peer) => this.sendDisconnectToPeer(peer, transport))
+      : []
+    const failures = await this.waitForDisconnects(disconnects)
 
+    // Read after the wait: a wallet paired in the meantime is removed too, so its accounts must go
     const peers: ExtendedPeerInfo[] = await transport.getPeers()
     const removePeerResult = transport.removeAllPeers()
 
     await this.removeAccountsForPeers(peers)
-
-    if (sendDisconnectToPeers) {
-      const disconnectPromises = peers.map((peer) => this.sendDisconnectToPeer(peer, transport))
-
-      await Promise.all(disconnectPromises)
+    await removePeerResult
+    if (failures.length > 0) {
+      throw failures[0]
     }
-
-    return removePeerResult
   }
 
   /**
@@ -3276,6 +3287,14 @@ export class DAppClient extends Client {
     return exposed.promise
   }
 
+  /**
+   * Tells the connected wallets that the session has ended (except over WalletConnect), removes
+   * them and their accounts, and closes the transport.
+   *
+   * Waits up to 5 seconds for the wallets to be told, so it can take that long when the relay is
+   * down. A wallet that cannot be told is only logged: the wallets are still removed, the active
+   * account cleared and the transport closed.
+   */
   public async disconnect() {
     if (!this._transport.isResolved()) {
       throw new Error('No transport available.')
@@ -3290,7 +3309,12 @@ export class DAppClient extends Client {
     const peers = await transport.getPeers()
     if (peers.length > 0) {
       const shouldNotifyPeers = !(transport instanceof WalletConnectTransport)
-      await this.removeAllPeers(shouldNotifyPeers)
+      try {
+        await this.removeAllPeers(shouldNotifyPeers)
+      } catch (error) {
+        // The wallets are already removed; finish the local clean-up anyway
+        logger.warn('disconnect', 'could not tell every wallet that the session ended', error)
+      }
     }
 
     await this.clearActiveAccount()
