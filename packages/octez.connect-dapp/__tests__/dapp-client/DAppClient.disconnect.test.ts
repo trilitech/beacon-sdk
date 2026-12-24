@@ -113,6 +113,23 @@ describe('DAppClient — incoming disconnect dialects', () => {
     ).resolves.toBe(1)
   })
 
+  it('does not send a disconnect back to the wallet', async () => {
+    const send = jest.spyOn(DAppClient.prototype as any, 'sendDisconnectToPeer')
+    try {
+      await expect(
+        channelClosedEvents({
+          id: 'message-id',
+          version: '4',
+          senderId: 'wallet-sender-id',
+          message: { type: 'disconnect' }
+        })
+      ).resolves.toBe(1)
+      expect(send).not.toHaveBeenCalled()
+    } finally {
+      send.mockRestore()
+    }
+  })
+
   it('still drops a wrapped message with no payload', async () => {
     await expect(
       channelClosedEvents({

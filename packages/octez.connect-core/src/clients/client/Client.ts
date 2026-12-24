@@ -25,6 +25,9 @@ import { getPreferredMessageProtocolVersion } from '../../message-protocol'
 
 const logger = new Logger('Client')
 
+/** How long removing a peer waits for the disconnect message before it goes ahead anyway. */
+const DISCONNECT_SEND_TIMEOUT_MS = 5000
+
 /**
  * @internalapi
  *
@@ -316,6 +319,38 @@ export abstract class Client extends BeaconClient {
     const selectedTransport = transport ?? (await this.transport)
 
     await selectedTransport.send(payload, peer)
+  }
+
+  /**
+   * Waits until every disconnect message was sent or failed, but not longer than
+   * `DISCONNECT_SEND_TIMEOUT_MS`: with the relay down a send can stay pending forever, and that
+   * must not keep the peer from being removed. Never rejects: returns the failures seen so far, in
+   * the order they happened.
+   */
+  protected async waitForDisconnects(disconnects: Promise<void>[]): Promise<unknown[]> {
+    if (disconnects.length === 0) {
+      return []
+    }
+
+    const failures: unknown[] = []
+    const settled = Promise.all(
+      disconnects.map((disconnect) =>
+        disconnect.catch((error: unknown) => {
+          failures.push(error)
+        })
+      )
+    )
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, DISCONNECT_SEND_TIMEOUT_MS)
+    })
+
+    await Promise.race([settled, timeout])
+    clearTimeout(timer)
+
+    // A copy: a send that fails after the wait is not reported
+    return [...failures]
   }
 
   /**
